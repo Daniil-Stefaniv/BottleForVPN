@@ -362,6 +362,79 @@ describe("живая консоль", () => {
     handle2.destroy();
   });
 
+  it("кнопка «Решить» у строк с известной проблемой вызывает onRemedy", async () => {
+    document.body.innerHTML = HTML;
+    const onRemedy = vi.fn();
+    const { deps, push } = makeDeps({ onRemedy });
+    const handle = mountConsole(
+      document.querySelector<HTMLElement>("#screen-doctor")!,
+      deps,
+    );
+    // Формулировки — дословно из журнала демона (bottle.failed +
+    // info про auth-user-pass у той же бутылки).
+    push({
+      ts: "2026-12-02T07:10:29Z",
+      level: "info",
+      src: "daemon",
+      event: "bottle.creds",
+      desc: "конфиг требует auth-user-pass, а сохранённых кредов нет",
+      ctx: { id: "iff" },
+    });
+    push({
+      ts: "2026-12-02T07:10:58Z",
+      level: "warn",
+      src: "daemon",
+      event: "bottle.failed",
+      desc: "поднятие бутылки не удалось",
+      ctx: {
+        id: "iff",
+        reason:
+          "аплаенс недоступен: токен утерян — удалите дистрибуцию pogrebok (wsl --unregister) и повторите",
+      },
+    });
+    push(event("2026-12-02T07:11:00Z", "bottle.up", "info", "daemon", "office поднята"));
+    await until(() => {
+      expect(document.querySelectorAll(".c-fix")).toHaveLength(2);
+    });
+
+    // Кнопка warn-строки ведёт на сброс аплаенса.
+    const fixes = [...document.querySelectorAll<HTMLButtonElement>(".c-fix")];
+    expect(fixes[1]?.title).toContain("Сбросить аплаенс");
+    fixes[1]?.click();
+    expect(onRemedy).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "appliance-reset" }),
+    );
+    // Кнопка info-строки — диалог кредов той бутылки.
+    fixes[0]?.click();
+    expect(onRemedy).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "creds", bottleId: "iff" }),
+    );
+    // Строка без известной проблемы — без кнопки.
+    handle.destroy();
+  });
+
+  it("без обработчика onRemedy кнопка «Решить» не показывается", async () => {
+    document.body.innerHTML = HTML;
+    const { deps, push } = makeDeps();
+    const handle = mountConsole(
+      document.querySelector<HTMLElement>("#screen-doctor")!,
+      deps,
+    );
+    push({
+      ts: "2026-12-02T07:10:58Z",
+      level: "warn",
+      src: "daemon",
+      event: "bottle.failed",
+      desc: "поднятие бутылки не удалось",
+      ctx: { id: "iff", reason: "аплаенс недоступен: токен утерян" },
+    });
+    await until(() => {
+      expect(listEvents()).toEqual(["bottle.failed"]);
+    });
+    expect(document.querySelectorAll(".c-fix")).toHaveLength(0);
+    handle.destroy();
+  });
+
   it("destroy: события после уничтожения не рендерятся", async () => {
     document.body.innerHTML = HTML;
     const { deps, push } = makeDeps();

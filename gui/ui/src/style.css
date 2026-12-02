@@ -790,6 +790,41 @@ button.copy {
   font-size: 0.85rem;
   box-shadow: 0 4px 18px rgb(0 0 0 / 0.18);
   z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+/* display:flex выше перекрывает UA-стиль hidden — возвращаем скрытие. */
+#toast[hidden] {
+  display: none;
+}
+
+#toast .toast-text {
+  overflow-wrap: anywhere;
+}
+
+/* Кнопки решения внутри тоста: контраст к цветному фону тоста. */
+#toast .toast-actions {
+  display: flex;
+  gap: 0.4rem;
+  flex-shrink: 0;
+}
+
+#toast .toast-action {
+  font: inherit;
+  font-size: 0.78rem;
+  padding: 0.2rem 0.6rem;
+  border: 1px solid rgb(255 255 255 / 0.65);
+  border-radius: var(--radius-sm);
+  background: rgb(255 255 255 / 0.16);
+  color: #fff;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+#toast .toast-action:hover {
+  background: rgb(255 255 255 / 0.32);
 }
 
 #toast.toast-error {
@@ -1388,12 +1423,30 @@ button.copy {
 
 .console-row {
   display: grid;
-  grid-template-columns: 70px 58px 64px minmax(120px, 200px) minmax(0, 1fr);
+  grid-template-columns: 70px 58px 64px minmax(120px, 200px) minmax(0, 1fr) auto;
   gap: 0.6rem;
   padding: 0.14rem 0.6rem;
   font-family: var(--mono);
   font-size: 0.72rem;
   align-items: baseline;
+}
+
+/* Кнопка решения в строке ленты (remedies.ts): компактная, в колонке
+   auto — у строк без решения колонка пустая. */
+.c-fix {
+  font-family: var(--font);
+  font-size: 0.66rem;
+  padding: 0 0.5rem;
+  border: 1px solid var(--primary);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--primary);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.c-fix:hover {
+  background: color-mix(in srgb, var(--primary) 14%, transparent);
 }
 
 .console-head {

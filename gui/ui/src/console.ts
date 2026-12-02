@@ -8,6 +8,7 @@
 // тестируемым.
 
 import type { DaemonStatsWire, EventWire } from "./ipc";
+import { remediesForEvent, type Remedy } from "./remedies";
 
 /** Максимум событий в буфере; старше — вытесняются (бриф Step 1). */
 export const BUFFER_CAP = 5000;
@@ -135,6 +136,12 @@ export interface ConsoleDeps {
   onDaemonEvent(fn: (event: EventWire) => void): () => void;
   /** daemon_stats; throw — демон недоступен. */
   stats(): Promise<DaemonStatsWire>;
+  /**
+   * Кнопка «Решить» в строках ленты с известной проблемой
+   * (remedies.ts): выполняет действие-решение. Без обработчика
+   * кнопка не показывается.
+   */
+  onRemedy?: (remedy: Remedy) => void;
 }
 
 export interface ConsoleHandle {
@@ -279,6 +286,22 @@ export function mountConsole(
       desc.className = "c-desc";
       desc.textContent = event.desc;
       row.append(time, level, src, code, desc);
+      // Кнопка решения: известная проблема лечится прямо из ленты
+      // (несколько решений — кнопка ведёт на самое специфичное).
+      const firstRemedy =
+        deps.onRemedy === undefined ? undefined : remediesForEvent(event)[0];
+      if (firstRemedy !== undefined) {
+        const fix = document.createElement("button");
+        fix.type = "button";
+        fix.className = "c-fix";
+        fix.textContent = "Решить";
+        fix.title = `${firstRemedy.label} — ${firstRemedy.hint}`;
+        const onRemedy = deps.onRemedy;
+        fix.addEventListener("click", () => {
+          onRemedy?.(firstRemedy);
+        });
+        row.append(fix);
+      }
       list.append(row);
     }
     // Автопрокрутка к последнему событию (спека §3.4).

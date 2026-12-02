@@ -14,6 +14,7 @@ import {
 } from "./list";
 import { askCredentials } from "./creds";
 import { mountConsole, type ConsoleHandle } from "./console";
+import { remediesForText, type Remedy } from "./remedies";
 import { collectLogs, loadDoctor } from "./doctor";
 import {
   installHotkeys,
@@ -50,18 +51,54 @@ export const WATCHDOG_MS = 30_000;
 
 export type ToastKind = "error" | "success";
 
-/** Показывает тост (ошибки дословно от демона, успехи — кратко). */
-function showToast(message: string, kind: ToastKind = "error"): void {
+/** Время жизни тоста: обычный — 8 с, с кнопками решений — дольше. */
+const TOAST_MS = 8000;
+const TOAST_REMEDY_MS = 20000;
+
+let toastTimer = 0;
+
+/**
+ * Показывает тост (ошибки дословно от демона, успехи — кратко).
+ * `remedies` — кнопки решения известной проблемы (remedies.ts):
+ * клик скрывает тост и выполняет действие.
+ */
+function showToast(
+  message: string,
+  kind: ToastKind = "error",
+  remedies: Remedy[] = [],
+): void {
   const toast = document.querySelector<HTMLElement>("#toast");
   if (toast === null) {
     return;
   }
-  toast.textContent = message;
+  window.clearTimeout(toastTimer);
+  toast.innerHTML = "";
+  const text = document.createElement("span");
+  text.className = "toast-text";
+  text.textContent = message;
+  toast.append(text);
+  if (remedies.length > 0) {
+    const actions = document.createElement("span");
+    actions.className = "toast-actions";
+    for (const remedy of remedies) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "toast-action";
+      button.textContent = remedy.label;
+      button.title = remedy.hint;
+      button.addEventListener("click", () => {
+        toast.hidden = true;
+        executeRemedy(remedy);
+      });
+      actions.append(button);
+    }
+    toast.append(actions);
+  }
   toast.className = kind === "success" ? "toast-success" : "toast-error";
   toast.hidden = false;
-  window.setTimeout(() => {
+  toastTimer = window.setTimeout(() => {
     toast.hidden = true;
-  }, 8000);
+  }, remedies.length > 0 ? TOAST_REMEDY_MS : TOAST_MS);
 }
 
 /** Подписчик на обновления строк сетки (tray-меню). */
@@ -284,7 +321,8 @@ export async function performBottleAction(
       await gui().stopBottle(id);
     }
   } catch (error) {
-    showToast(error instanceof Error ? error.message : String(error));
+    const message = error instanceof Error ? error.message : String(error);
+    showToast(message, "error", remediesForText(message, id));
   } finally {
     pendingActions.delete(id);
     renderAll(rowsCache);
@@ -294,8 +332,10 @@ export async function performBottleAction(
 /**
  * «Логин и пароль» (пункт 9): модальный диалог обновления кредов
  * бутылки; сохранение — в зашифрованную БД с синхронизацией демону.
+ * `thenStart` — после сохранения повторить запуск бутылки (кнопка
+ * решения «нет сохранённого логина/пароля»).
  */
-function openCredsDialog(id: string): void {
+function openCredsDialog(id: string, opts?: { thenStart?: boolean }): void {
   void askCredentials(id).then(async (creds) => {
     if (creds === null) {
       return;
@@ -304,10 +344,36 @@ function openCredsDialog(id: string): void {
       await gui().updateCredentials(id, creds.username, creds.password);
       showToast(`Логин и пароль бутылки ${id} сохранены`, "success");
       await refreshBottles();
+      if (opts?.thenStart === true) {
+        await performBottleAction(id, "start");
+      }
     } catch (error) {
       showToast(error instanceof Error ? error.message : String(error));
     }
   });
+}
+
+/**
+ * Выполняет кнопку решения (remedies.ts): каждое действие — уже
+ * существующий сценарий GUI (креды, upgrade аплаенса, запуск демона).
+ */
+export function executeRemedy(remedy: Remedy): void {
+  switch (remedy.id) {
+    case "creds":
+      if (remedy.bottleId !== undefined) {
+        openCredsDialog(remedy.bottleId, { thenStart: true });
+      }
+      break;
+    case "appliance-reset":
+      void onApplianceUpgrade(true);
+      break;
+    case "appliance-upgrade":
+      void onApplianceUpgrade(false);
+      break;
+    case "daemon-start":
+      void onStartDaemon();
+      break;
+  }
 }
 
 /** «Запустить демона»: спавн pogrebok-daemon, затем подключение и sync. */
@@ -404,6 +470,9 @@ function mountDoctorConsole(): void {
       return () => setDaemonLogListener(null);
     },
     stats: () => gui().daemonStats(),
+    onRemedy: (remedy) => {
+      executeRemedy(remedy);
+    },
   });
 }
 

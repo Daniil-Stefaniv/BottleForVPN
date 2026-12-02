@@ -361,6 +361,107 @@ describe("главное окно 0.3", () => {
     const toast = document.querySelector<HTMLElement>("#toast");
     expect(toast?.hidden).toBe(false);
     expect(toast?.textContent).toBe("бутылка занята: идёт проброс портов");
+    // Неизвестная ошибка — без кнопок решения.
+    expect(document.querySelectorAll("#toast .toast-action")).toHaveLength(0);
+  });
+
+  it("«токен утерян»: тост с кнопкой «Сбросить аплаенс», клик — upgrade --force", async () => {
+    const { app, backend, ipc } = await boot();
+    const api = makeGuiApi({
+      startBottle: vi.fn(async () => {
+        throw new Error(
+          "аплаенс недоступен: токен утерян — удалите дистрибуцию pogrebok (wsl --unregister) и повторите",
+        );
+      }),
+    });
+    backend.setGuiApi(api);
+    const invoker = vi.fn(async (args: string[]) => {
+      if (args.includes("upgrade")) {
+        return {
+          stdout: JSON.stringify({
+            Upgraded: { previous: "0.3.0", current: "0.3.1" },
+          }),
+          code: 0,
+        };
+      }
+      return {
+        stdout: JSON.stringify({ DoctorReport: { items: [] } }),
+        code: 0,
+      };
+    });
+    ipc.setBottleInvoker(invoker);
+    app.setConfirmAction(() => true);
+    app.mountApp({ once: true });
+    await until(() => {
+      expect(gridIds()).toHaveLength(2);
+    });
+
+    await app.performBottleAction("office-a", "start");
+    const fix = document.querySelector<HTMLButtonElement>(
+      "#toast .toast-action",
+    );
+    expect(fix?.textContent).toBe("Сбросить аплаенс");
+
+    fix?.click();
+    await until(() => {
+      expect(invoker).toHaveBeenCalledWith(["--json", "upgrade", "--force"]);
+    });
+    // Тост ошибки скрыт кликом, результат — успешным тостом.
+    await until(() => {
+      expect(document.querySelector("#toast")?.textContent).toContain(
+        "Аплаенс обновлён",
+      );
+    });
+  });
+
+  it("«нет сохранённого логина/пароля»: кнопка открывает диалог кредов и повторяет старт", async () => {
+    const { app, backend } = await boot();
+    const api = makeGuiApi({
+      startBottle: vi.fn(async () => {
+        throw new Error(
+          "бутылка «office-b»: нет сохранённого логина/пароля — обновите их кнопкой «Логин и пароль»",
+        );
+      }),
+    });
+    backend.setGuiApi(api);
+    app.mountApp({ once: true });
+    await until(() => {
+      expect(gridIds()).toHaveLength(2);
+    });
+
+    await app.performBottleAction("office-b", "start");
+    const fix = document.querySelector<HTMLButtonElement>(
+      "#toast .toast-action",
+    );
+    expect(fix?.textContent).toBe("Логин и пароль…");
+
+    fix?.click();
+    const dialog = document.querySelector<HTMLDialogElement>("#creds-dialog");
+    await until(() => {
+      expect(dialog?.open).toBe(true);
+    });
+    expect(document.querySelector("#creds-bottle-id")?.textContent).toBe(
+      "office-b",
+    );
+    document.querySelector<HTMLInputElement>("#creds-username")!.value =
+      "vpn-user";
+    document.querySelector<HTMLInputElement>("#creds-password")!.value =
+      "s3cret";
+    document
+      .querySelector<HTMLFormElement>("#creds-form")
+      ?.dispatchEvent(new Event("submit", { cancelable: true }));
+
+    await until(() => {
+      expect(api.updateCredentials).toHaveBeenCalledWith(
+        "office-b",
+        "vpn-user",
+        "s3cret",
+      );
+    });
+    // Креды сохранены — старт повторяется автоматически.
+    await until(() => {
+      expect(api.startBottle).toHaveBeenCalledTimes(2);
+    });
   });
 
   it("«Логин и пароль»: модальный диалог сохраняет креды через мост", async () => {
