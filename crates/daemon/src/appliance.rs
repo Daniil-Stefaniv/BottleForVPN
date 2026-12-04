@@ -309,11 +309,42 @@ async fn ensure_appliance_with_port(
     port: u16,
 ) -> Result<ApplianceHandle, DaemonError> {
     let token = provision_token(wsl, data_root, rootfs_tar).await?;
+    // До двух попыток handshake. Агент может помнить ДРУГОЙ токен
+    // (рассинхрон локальной копии и `/etc/bottle-agent/token` в VM —
+    // гонка провижининга при свежем импорте или ручной unregister с
+    // последующим восстановлением из другой копии): AUTH лечится
+    // перезаписью НАШЕГО токена в VM и перезапуском VM — при загрузке
+    // агент перечитывает файл. Локальная копия при этом не меняется.
+    for attempt in 1..=2 {
+        match connect_and_handshake(wsl, &token, port, connect_timeout).await {
+            Ok(handle) => return Ok(handle),
+            Err(DaemonError::ApplianceTokenLost) if attempt == 1 => {
+                tracing::warn!(
+                    "агент отверг токен (AUTH): перезаписываю токен в VM и перезапускаю её"
+                );
+                write_token_into_vm(wsl, &token).await?;
+                if let Err(error) = wsl.run(&["--terminate", DISTRIBUTION], None).await {
+                    tracing::warn!(%error, "wsl --terminate не удался — повторяю handshake как есть");
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("цикл завершается на второй попытке через Err(error)")
+}
+
+/// Будит VM, узнаёт её адрес и выполняет handshake с агентом.
+async fn connect_and_handshake(
+    wsl: &dyn WslRunner,
+    token: &str,
+    port: u16,
+    connect_timeout: Duration,
+) -> Result<ApplianceHandle, DaemonError> {
     wake(wsl).await?;
     let vm_ip = appliance_ip(wsl, connect_timeout).await?;
     let stream = connect_with_retries(vm_ip, port, connect_timeout).await?;
     let mut conn = Framed::new(stream, AgentCodec);
-    let (_, appliance_version) = handshake(&mut conn, &token, connect_timeout).await?;
+    let (_, appliance_version) = handshake(&mut conn, token, connect_timeout).await?;
     tracing::info!(%vm_ip, port, "соединение с агентом аплаенса установлено");
     Ok(ApplianceHandle {
         vm_ip,
@@ -381,6 +412,14 @@ async fn provision_token(
         &crate::paths::appliance_token_path(data_root),
         token.as_bytes(),
     )?;
+    // Запись токена — первая команда, разбудившая VM: агент из
+    // wsl.conf [boot] мог стартовать раньше `cat` и создать СВОЙ токен
+    // (он кэшируется в памяти агента). Перезапускаем VM, чтобы агент
+    // гарантированно перечитал файл с нашим токеном. Если terminate не
+    // удался — страховкой сработает AUTH-самолечение в ensure.
+    if let Err(error) = wsl.run(&["--terminate", DISTRIBUTION], None).await {
+        tracing::warn!(%error, "wsl --terminate после провижининга не удался — продолжаю");
+    }
     Ok(token)
 }
 
@@ -939,107 +978,126 @@ mod tests {
     /// Поднимает фейк-агента на 127.0.0.1:0, говорящего протоколом
     /// кадр-JSON (тот же LengthJsonCodec, что у настоящего агента).
     async fn spawn_fake_agent(scenario: AgentScenario, token: SharedToken) -> SocketAddr {
+        spawn_fake_agent_sequence(vec![scenario], token).await
+    }
+
+    /// Фейк-агент, принимающий по одному подключению на каждый сценарий
+    /// из списка (AUTH-самолечение переподключается после terminate).
+    async fn spawn_fake_agent_sequence(
+        scenarios: Vec<AgentScenario>,
+        token: SharedToken,
+    ) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
         tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("демон подключится");
-            stream.set_nodelay(true).expect("nodelay");
-            let (read_half, mut write_half) = stream.into_split();
-            let mut reader = FramedRead::new(read_half, LengthJsonCodec::<AgentRequest>::new());
-            let mut codec = LengthJsonCodec::<AgentReply>::new();
+            for scenario in scenarios {
+                let (stream, _) = listener.accept().await.expect("демон подключится");
+                run_agent_connection(stream, scenario, &token).await;
+            }
+        });
+        addr
+    }
 
-            // Первым сообщением — Hello с тем же токеном.
-            let hello = reader
-                .next()
-                .await
-                .expect("кадр Hello")
-                .expect("валидный Hello");
-            let AgentRequest::Hello {
-                version,
-                token: hello_token,
-            } = hello
-            else {
-                panic!("первым сообщением ожидается Hello, получено {hello:?}");
-            };
-            assert_eq!(version, PROTOCOL_VERSION, "демон шлёт текущую версию");
+    /// Одно подключение фейк-агента: Hello → поведение по сценарию.
+    async fn run_agent_connection(stream: TcpStream, scenario: AgentScenario, token: &SharedToken) {
+        stream.set_nodelay(true).expect("nodelay");
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = FramedRead::new(read_half, LengthJsonCodec::<AgentRequest>::new());
+        let mut codec = LengthJsonCodec::<AgentReply>::new();
+
+        // Первым сообщением — Hello с тем же токеном.
+        let hello = reader
+            .next()
+            .await
+            .expect("кадр Hello")
+            .expect("валидный Hello");
+        let AgentRequest::Hello {
+            version,
+            token: hello_token,
+        } = hello
+        else {
+            panic!("первым сообщением ожидается Hello, получено {hello:?}");
+        };
+        assert_eq!(version, PROTOCOL_VERSION, "демон шлёт текущую версию");
+        // ErrorAuth моделирует рассинхрон токенов — сверка не нужна.
+        if !matches!(scenario, AgentScenario::ErrorAuth) {
             if let Some(expected) = token.get() {
                 assert_eq!(
                     hello_token, expected,
                     "токен Hello должен совпадать с провижененным"
                 );
             }
+        }
 
-            match scenario {
-                AgentScenario::HelloAckVersion(v) => {
-                    send_reply(
-                        &mut write_half,
-                        &mut codec,
-                        AgentReply::HelloAck {
-                            version: v,
-                            appliance_version: "0.1.0-test".to_string(),
-                            vm_ip: Ipv4Addr::LOCALHOST,
-                        },
-                    )
-                    .await;
-                }
-                AgentScenario::ErrorVersion => {
-                    send_reply(
-                        &mut write_half,
-                        &mut codec,
-                        AgentReply::Error {
-                            code: err::VERSION.to_string(),
-                            message: "версия не совпадает".to_string(),
-                        },
-                    )
-                    .await;
-                }
-                AgentScenario::ErrorAuth => {
-                    send_reply(
-                        &mut write_half,
-                        &mut codec,
-                        AgentReply::Error {
-                            code: err::AUTH.to_string(),
-                            message: "неверный токен".to_string(),
-                        },
-                    )
-                    .await;
-                }
-                AgentScenario::Silent => {
-                    std::future::pending::<()>().await;
-                }
-                AgentScenario::Happy { answer_requests } => {
-                    send_reply(
-                        &mut write_half,
-                        &mut codec,
-                        AgentReply::HelloAck {
-                            version: PROTOCOL_VERSION,
-                            appliance_version: "0.1.0-test".to_string(),
-                            vm_ip: Ipv4Addr::LOCALHOST,
-                        },
-                    )
-                    .await;
-                    for _ in 0..answer_requests {
-                        let Some(Ok(req)) = reader.next().await else {
-                            return; // демон отключился
-                        };
-                        let reply = match req {
-                            AgentRequest::Up(args) => AgentReply::Ready { id: args.id },
-                            AgentRequest::Status { .. } => AgentReply::Status {
-                                bottles: Vec::new(),
-                            },
-                            AgentRequest::Down { .. } | AgentRequest::Shutdown => AgentReply::Ok,
-                            AgentRequest::Hello { .. } => AgentReply::Error {
-                                code: err::BAD_REQUEST.to_string(),
-                                message: "повторный Hello".to_string(),
-                            },
-                        };
-                        send_reply(&mut write_half, &mut codec, reply).await;
-                    }
-                    let _ = write_half.shutdown().await;
-                }
+        match scenario {
+            AgentScenario::HelloAckVersion(v) => {
+                send_reply(
+                    &mut write_half,
+                    &mut codec,
+                    AgentReply::HelloAck {
+                        version: v,
+                        appliance_version: "0.1.0-test".to_string(),
+                        vm_ip: Ipv4Addr::LOCALHOST,
+                    },
+                )
+                .await;
             }
-        });
-        addr
+            AgentScenario::ErrorVersion => {
+                send_reply(
+                    &mut write_half,
+                    &mut codec,
+                    AgentReply::Error {
+                        code: err::VERSION.to_string(),
+                        message: "версия не совпадает".to_string(),
+                    },
+                )
+                .await;
+            }
+            AgentScenario::ErrorAuth => {
+                send_reply(
+                    &mut write_half,
+                    &mut codec,
+                    AgentReply::Error {
+                        code: err::AUTH.to_string(),
+                        message: "неверный токен".to_string(),
+                    },
+                )
+                .await;
+            }
+            AgentScenario::Silent => {
+                std::future::pending::<()>().await;
+            }
+            AgentScenario::Happy { answer_requests } => {
+                send_reply(
+                    &mut write_half,
+                    &mut codec,
+                    AgentReply::HelloAck {
+                        version: PROTOCOL_VERSION,
+                        appliance_version: "0.1.0-test".to_string(),
+                        vm_ip: Ipv4Addr::LOCALHOST,
+                    },
+                )
+                .await;
+                for _ in 0..answer_requests {
+                    let Some(Ok(req)) = reader.next().await else {
+                        return; // демон отключился
+                    };
+                    let reply = match req {
+                        AgentRequest::Up(args) => AgentReply::Ready { id: args.id },
+                        AgentRequest::Status { .. } => AgentReply::Status {
+                            bottles: Vec::new(),
+                        },
+                        AgentRequest::Down { .. } | AgentRequest::Shutdown => AgentReply::Ok,
+                        AgentRequest::Hello { .. } => AgentReply::Error {
+                            code: err::BAD_REQUEST.to_string(),
+                            message: "повторный Hello".to_string(),
+                        },
+                    };
+                    send_reply(&mut write_half, &mut codec, reply).await;
+                }
+                let _ = write_half.shutdown().await;
+            }
+        }
     }
 
     /// Отправляет ответ фейк-агента (fallible-путь Encoder, как в
@@ -1131,7 +1189,7 @@ mod tests {
         }
 
         // Последовательность вызовов: листинг → импорт → запись токена
-        // в VM → wake → ip addr.
+        // в VM → перезапуск VM → wake → ip addr.
         let calls = wsl.calls();
         assert_eq!(calls[0].args(), ["-l", "-q"], "всё начинается с листинга");
 
@@ -1148,10 +1206,14 @@ mod tests {
             "токен пишется в VM через stdin с завершающим \\n"
         );
 
+        let terminate = position(&calls, "--terminate");
         let wake = position(&calls, "/bin/true");
         let ip_addr = position(&calls, "scope");
         assert!(import < token_write, "импорт до записи токена: {calls:?}");
-        assert!(token_write < wake, "запись токена до wake: {calls:?}");
+        assert!(
+            token_write < terminate && terminate < wake,
+            "после записи токена VM перезапускается до wake: {calls:?}"
+        );
         assert!(wake < ip_addr, "wake до ip addr: {calls:?}");
         assert_eq!(
             calls[ip_addr].args()[3..],
@@ -1564,12 +1626,20 @@ mod tests {
 
     #[tokio::test]
     async fn agent_auth_error_reports_lost_token() {
-        let (_tmp, wsl, root, rootfs, addr) = existing_install(AgentScenario::ErrorAuth).await;
+        let (_tmp, root, rootfs) = test_data();
+        std::fs::write(crate::paths::appliance_token_path(&root), "local-token\n").unwrap();
+        let wsl = FakeWsl::new(true);
+        wsl.token.set("local-token".to_string());
+        let addr = spawn_fake_agent_sequence(
+            vec![AgentScenario::ErrorAuth, AgentScenario::ErrorAuth],
+            wsl.token.clone(),
+        )
+        .await;
 
         let error =
             ensure_appliance_with_port(&wsl, &root, &rootfs, Duration::from_secs(5), addr.port())
                 .await
-                .expect_err("агент отверг токен");
+                .expect_err("агент отверг токен после повторной записи");
 
         assert!(
             matches!(error, DaemonError::ApplianceTokenLost),
@@ -1578,6 +1648,47 @@ mod tests {
         assert!(
             error.to_string().contains("wsl --unregister"),
             "подсказка восстановления: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_mismatch_self_heals_by_rewriting_token_and_restarting_vm() {
+        let (_tmp, root, rootfs) = test_data();
+        std::fs::write(crate::paths::appliance_token_path(&root), "daemon-token\n").unwrap();
+        let wsl = FakeWsl::new(true);
+        wsl.token.set("agent-token".to_string());
+        let addr = spawn_fake_agent_sequence(
+            vec![
+                AgentScenario::ErrorAuth,
+                AgentScenario::Happy { answer_requests: 0 },
+            ],
+            wsl.token.clone(),
+        )
+        .await;
+
+        let handle =
+            ensure_appliance_with_port(&wsl, &root, &rootfs, Duration::from_secs(5), addr.port())
+                .await
+                .expect("AUTH-самолечение приводит к успешному handshake");
+
+        assert_eq!(handle.vm_ip, Ipv4Addr::LOCALHOST);
+        assert_eq!(wsl.token.get().as_deref(), Some("daemon-token"));
+        assert_eq!(
+            std::fs::read_to_string(crate::paths::appliance_token_path(&root)).unwrap(),
+            "daemon-token\n",
+            "локальная копия токена не меняется"
+        );
+        let calls = wsl.calls();
+        let token_write = position(&calls, "cat > /etc/bottle-agent/token");
+        assert_eq!(
+            calls[token_write].stdin,
+            Some(b"daemon-token\n".to_vec()),
+            "в VM перезаписывается токен из локальной копии"
+        );
+        let terminate = position(&calls, "--terminate");
+        assert!(
+            token_write < terminate,
+            "после записи токена VM перезапускается: {calls:?}"
         );
     }
 
