@@ -90,7 +90,9 @@ jobs:
       - run: cargo build -p daemon -p cli --target aarch64-apple-darwin
 
   agent-integration:
-    runs-on: ubuntu-latest
+    # Ubuntu 26.04 ломает wireguard-go в netns, а OpenVPN 2.7 отклоняет
+    # static-key стенд без отдельного разрешения устаревшего режима.
+    runs-on: ubuntu-24.04
     # Дёшево (×1), но долго: на PR не гоняем, гейт PR — rust-checks.
     if: github.event_name != 'pull_request'
     steps:
