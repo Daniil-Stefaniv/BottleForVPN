@@ -65,7 +65,10 @@ Copy-Item $RootfsPath "$layout/appliance/pogrebok-rootfs.tar.gz"
 Copy-Item $GuiExePath "$layout/pogrebok-gui.exe"
 
 if ([string]::IsNullOrWhiteSpace($NGateRootfsPath)) {
-    $NGateRootfsPath = Join-Path (Split-Path -Parent $RootfsPath) "pogrebok-ngate-rootfs.tar.gz"
+    # Resolve-Path нужен для CI: при RootfsPath="pogrebok-rootfs.tar.gz"
+    # Split-Path -Parent возвращает пустую строку, запрещённую для Join-Path.
+    $rootfsFullPath = (Resolve-Path -LiteralPath $RootfsPath).Path
+    $NGateRootfsPath = Join-Path (Split-Path -Parent $rootfsFullPath) "pogrebok-ngate-rootfs.tar.gz"
 }
 $ngateIncluded = Test-Path $NGateRootfsPath -PathType Leaf
 if ($ngateIncluded) {

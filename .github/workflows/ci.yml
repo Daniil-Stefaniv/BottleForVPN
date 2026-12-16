@@ -31,7 +31,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo test --workspace -- --test-threads=1
 
   windows-checks:
     runs-on: windows-latest
@@ -43,16 +43,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo build --workspace
-      - run: cargo test --workspace
+      - run: cargo test --workspace -- --test-threads=1
         timeout-minutes: 20
       # Поведенческий тест маршрутов pogrebok-svc: реальный ActiveStore,
       # add/del точечного маршрута через шлюз по умолчанию (раннер
       # под администратором).
-      - run: cargo test -p svc --test routes_win -- --ignored
+      - run: cargo test -p svc --test routes_win -- --ignored --test-threads=1
       # Поведенческий тест службы целиком: install → RPC (Hello/Add/
       # List) → обрыв соединения демона → маршруты сессии сняты ≤10 с →
       # сверка журнала при повторном старте подбирает сироту → uninstall.
-      - run: cargo test -p svc --test svc_win -- --ignored
+      - run: cargo test -p svc --test svc_win -- --ignored --test-threads=1
       # Приёмка C1 (финальное ревью M4): MSI собирается на каждом PR с
       # заглушками файлов — «orphaned component»-класс ошибок WiX
       # ловится здесь, а не в день релизного тега.
@@ -73,10 +73,10 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path msi-smoke.msi)) { throw 'wix build не прошёл' }
 
   # macOS-гейт (M4 Task 8, Review Focus #5): три таргета зелёные в
-  # каждом PR — ubuntu, windows, macos-14 (arm64). Юнит-тесты включая
+  # каждом PR — ubuntu, windows, macos-latest (arm64). Юнит-тесты включая
   # реальный UDS-круг сервер+клиент (Task 7) + явный check aarch64.
   macos-checks:
-    runs-on: macos-14
+    runs-on: macos-latest
     # Самый дорогой раннер (×10): только теги и ручной запуск.
     if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     steps:
@@ -86,7 +86,7 @@ jobs:
           targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo test --workspace -- --test-threads=1
       - run: cargo build -p daemon -p cli --target aarch64-apple-darwin
 
   agent-integration:
@@ -130,7 +130,7 @@ jobs:
         include:
           - os: windows-latest
             binary: pogrebok-gui.exe
-          - os: macos-14
+          - os: macos-latest
             binary: pogrebok-gui
     runs-on: ${{ matrix.os }}
     # Windows + macOS (×2/×10): только теги и ручной запуск.
