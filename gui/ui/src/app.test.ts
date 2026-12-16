@@ -120,6 +120,7 @@ function makeGuiApi(overrides: Partial<GuiApi> = {}): GuiApi {
     daemonConnect: vi.fn(async () => {}),
     startBottle: vi.fn(async () => {}),
     stopBottle: vi.fn(async () => {}),
+    launchRdp: vi.fn(async () => {}),
     stopDaemon: vi.fn(async () => {}),
     daemonStats: vi.fn(async () => ({ ...STATS })),
     guiLogRecent: vi.fn(async () => []),
@@ -289,6 +290,32 @@ describe("главное окно 0.3", () => {
     expect(degradedPill?.getAttribute("title")).toBe(
       "handshake не проходит 94 с",
     );
+  });
+
+  it("кнопка RDP передаёт в Rust id и актуальный порт из StateChanged", async () => {
+    const { app, backend } = await boot();
+    const api = makeGuiApi();
+    backend.setGuiApi(api);
+    app.mountApp({ once: true });
+    await until(() => {
+      expect(gridIds()).toHaveLength(2);
+    });
+
+    app.handleDaemonEvent({
+      StateChanged: {
+        id: "office-a",
+        state: "up",
+        detail: null,
+        socks5: 55123,
+        forwards: [{ port: 59132, target: "10.10.20.3:54321" }],
+      },
+    });
+    gridRow("office-a")
+      ?.querySelector<HTMLButtonElement>("[data-role=rdp]")
+      ?.click();
+    await until(() => {
+      expect(api.launchRdp).toHaveBeenCalledWith("office-a", 59132);
+    });
   });
 
   it("разрыв event-соединения гасит сетку до переподключения", async () => {

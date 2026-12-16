@@ -17,6 +17,10 @@ pub const DAEMON_PIPE: &str = r"\\.\pipe\pogrebok-daemon";
 /// Имя UDS-сокета демона внутри каталога данных (macOS/Unix, M4 D3).
 pub const DAEMON_SOCK_FILE: &str = "daemon.sock";
 
+/// Имя файла сеансового токена GUI внутри каталога данных. Демон создаёт
+/// его на время работы, чтобы новый процесс GUI мог переподключиться.
+pub const GUI_TOKEN_FILE: &str = "gui-token";
+
 /// Путь UDS-сокета демона: `<data>/daemon.sock`. Каталог данных уже
 /// 0700 (Store), файл сокета — 0600 (прав достаточно, токен не нужен).
 pub fn daemon_socket_path(data_dir: &std::path::Path) -> std::path::PathBuf {
@@ -341,6 +345,27 @@ pub enum DaemonEvent {
     },
     /// Событие журнала из реестра (спека §6) для живой консоли.
     Log(Box<crate::events::Event>),
+}
+
+impl DaemonEvent {
+    /// Push-снимок рантайма: единое преобразование для живых переходов
+    /// менеджеров и начальной синхронизации новой подписки GUI.
+    pub fn state_changed(state: RuntimeState) -> Self {
+        let name = state.state.as_str().to_string();
+        let detail = match &state.state {
+            BottleState::Degraded { reason } | BottleState::Failed { reason } => {
+                Some(reason.clone())
+            }
+            _ => None,
+        };
+        Self::StateChanged {
+            id: state.id,
+            state: name,
+            detail,
+            socks5: state.socks5,
+            forwards: state.forwards,
+        }
+    }
 }
 
 #[cfg(test)]

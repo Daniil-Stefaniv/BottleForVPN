@@ -515,8 +515,18 @@ button.copy {
   min-width: 0;
 }
 
-.field.span-2 {
+.span-2 {
   grid-column: span 2;
+}
+
+#e-config-builder > .section-hint {
+  margin-top: 0.25rem;
+}
+
+.field textarea {
+  min-height: 5rem;
+  resize: vertical;
+  font: inherit;
 }
 
 .field label {
@@ -982,7 +992,7 @@ button.copy {
 
 .grid-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 86px 74px 86px 110px;
+  grid-template-columns: minmax(0, 1fr) 86px 64px 74px 86px 110px;
   gap: 6px;
   align-items: center;
   padding: 0.4rem 0.55rem;

@@ -37,41 +37,44 @@ struct DaemonInner {
 
 /// Управление спавненным демоном: один экземпляр на приложение
 /// (tauri State), журнал дочитывается фоновой задачей (внутренность
-/// за Arc — ридер живёт в 'static-задаче). Токен авторизации
-/// генерируется при старте GUI и передаётся демону `--gui-token`
-/// (0.3, спека §5; живёт только в памяти GUI).
+/// за Arc — ридер живёт в 'static-задаче). Работающий демон публикует
+/// сеансовый токен в защищённом каталоге данных: новый GUI читает его
+/// при старте и может переподключиться без перезапуска VPN.
 #[derive(Clone)]
 pub struct DaemonHandle {
     inner: Arc<Mutex<DaemonInner>>,
-    token: String,
+    token: Arc<Mutex<String>>,
 }
 
 impl Default for DaemonHandle {
     fn default() -> Self {
         Self {
             inner: Arc::new(Mutex::new(DaemonInner::default())),
-            token: crate::daemon_client::generate_token(),
+            token: Arc::new(Mutex::new(
+                load_persisted_token().unwrap_or_else(crate::daemon_client::generate_token),
+            )),
         }
     }
 }
 
 impl DaemonHandle {
-    /// Токен авторизации GUI→демон этой сессии (для DaemonClient).
-    // Проводится в Tauri-команды в задачах 14–15 (запуск демона + sync).
-    #[allow(dead_code)]
-    pub fn token(&self) -> &str {
-        &self.token
+    /// Токен авторизации GUI→демона этой сессии (для DaemonClient).
+    pub fn token(&self) -> String {
+        self.token.lock().expect("токен демона не отравлен").clone()
     }
 
     /// Запускает демона `pogrebok-daemon` (резолв как у CLI: env → рядом
-    /// с exe → PATH) с токеном авторизации; повторный вызов при живом
+    /// с exe → PATH) с новым сеансовым токеном; повторный вызов при живом
     /// процессе — ошибка.
     pub async fn start(&self) -> Result<(), String> {
+        let token = crate::daemon_client::generate_token();
         self.start_custom(
             resolve_daemon_path(),
-            vec!["--gui-token".to_string(), self.token.clone()],
+            vec!["--gui-token".to_string(), token.clone()],
         )
-        .await
+        .await?;
+        *self.token.lock().expect("токен демона не отравлен") = token;
+        Ok(())
     }
 
     /// Запускает конкретную программу как «демона» (тесты/dev).
@@ -216,6 +219,23 @@ impl LogHandle {
     }
 }
 
+/// Читает токен работающего демона из локального каталога данных.
+/// Повреждённый или устаревший по формату файл игнорируется: если демон
+/// не запущен, GUI создаст новый токен при его запуске.
+fn load_persisted_token() -> Option<String> {
+    let path = bottle_core::ipc::default_data_dir()?.join(bottle_core::ipc::GUI_TOKEN_FILE);
+    read_token_file(&path)
+}
+
+fn read_token_file(path: &std::path::Path) -> Option<String> {
+    let token = std::fs::read_to_string(path).ok()?.trim().to_string();
+    (token.len() == 64
+        && token
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()))
+    .then_some(token)
+}
+
 /// Резолвит исполняемый файл демона: env (dev/тесты) → рядом с GUI
 /// (MSI/.app, D5) → PATH.
 fn resolve_daemon_path() -> PathBuf {
@@ -264,6 +284,19 @@ mod tests {
                 vec!["-c".into(), "echo started; sleep 30".into()],
             )
         }
+    }
+
+    #[test]
+    fn persisted_session_token_is_read_and_validated() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("gui-token");
+        let token = crate::daemon_client::generate_token();
+        std::fs::write(&path, format!("{token}\n")).unwrap();
+        assert_eq!(read_token_file(&path).as_deref(), Some(token.as_str()));
+
+        std::fs::write(&path, "not-a-session-token").unwrap();
+        assert!(read_token_file(&path).is_none());
+        assert!(read_token_file(&dir.path().join("missing")).is_none());
     }
 
     #[tokio::test]

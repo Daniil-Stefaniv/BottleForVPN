@@ -4,7 +4,8 @@
 //!
 //! Импорт — после разблокировки, одной кнопкой; битый файл пропускается
 //! с причиной и не прерывает импорт (Review Focus #2); старые файлы
-//! не удаляются (остаются бэкапом).
+//! не удаляются (остаются бэкапом). Выбор «импортировано» или «пропущено»
+//! запоминается отдельной меткой, чтобы не предлагать миграцию снова.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,8 @@ use bottle_core::ipc::FullProfile;
 use bottle_core::profile::{parse_profile, BottleKind};
 
 use super::Vault;
+
+const LEGACY_DONE_FILE: &str = ".migration-done";
 
 /// Отчёт об импорте: что перенесено, что пропущено (id + причина).
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -32,12 +35,51 @@ pub fn legacy_dir() -> Option<PathBuf> {
 }
 
 /// Число TOML-профилей 0.2.x, доступных для импорта; `None` — каталога
-/// нет, предлагать импорт не нужно.
+/// нет либо пользователь уже завершил или пропустил миграцию.
 // Вызывается Tauri-командой из Task 14+ (баннер «найдены профили 0.2.x»).
 #[allow(dead_code)]
 pub fn detect_legacy() -> Option<usize> {
-    let dir = legacy_dir()?;
-    Some(count_toml(&dir)).filter(|count| *count > 0)
+    detect_legacy_in(&legacy_dir()?)
+}
+
+fn detect_legacy_in(dir: &Path) -> Option<usize> {
+    if dir.join(LEGACY_DONE_FILE).exists() {
+        return None;
+    }
+    Some(count_toml(dir)).filter(|count| *count > 0)
+}
+
+/// Запоминает явное решение пользователя после импорта или пропуска.
+/// Старые профили не изменяются и остаются резервной копией.
+pub fn mark_legacy_done() -> Result<(), String> {
+    let dir = legacy_dir().ok_or_else(|| "профили 0.2.x не найдены".to_string())?;
+    mark_legacy_done_in(&dir)
+}
+
+fn mark_legacy_done_in(dir: &Path) -> Result<(), String> {
+    let marker = dir.join(LEGACY_DONE_FILE);
+    fs::write(&marker, b"legacy migration resolved\n").map_err(|e| {
+        format!(
+            "не удалось сохранить решение о миграции {}: {e}",
+            marker.display()
+        )
+    })
+}
+
+/// После полного сброса хранилища старые профили снова можно импортировать.
+pub fn clear_legacy_done() -> Result<(), String> {
+    let Some(dir) = legacy_dir() else {
+        return Ok(());
+    };
+    let marker = dir.join(LEGACY_DONE_FILE);
+    match fs::remove_file(&marker) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "не удалось сбросить решение о миграции {}: {e}",
+            marker.display()
+        )),
+    }
 }
 
 /// Импортирует профили 0.2.x из штатного каталога в хранилище.
@@ -263,5 +305,21 @@ mod tests {
     #[test]
     fn count_toml_counts_profiles() {
         assert_eq!(count_toml(&fixtures()), 3);
+    }
+
+    /// После явного решения старые TOML остаются бэкапом, но повторный
+    /// запуск больше не предлагает миграцию.
+    #[test]
+    fn migration_done_hides_legacy_profiles_without_deleting_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("office-a.toml");
+        fs::write(&profile, "id = \"office-a\"").unwrap();
+        assert_eq!(detect_legacy_in(tmp.path()), Some(1));
+
+        mark_legacy_done_in(tmp.path()).unwrap();
+
+        assert_eq!(detect_legacy_in(tmp.path()), None);
+        assert!(profile.exists());
+        assert!(tmp.path().join(LEGACY_DONE_FILE).exists());
     }
 }

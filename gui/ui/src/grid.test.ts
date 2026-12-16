@@ -27,6 +27,7 @@ function mount(): HTMLElement {
 function handlers(over: Partial<GridHandlers> = {}): GridHandlers {
   return {
     onAction: vi.fn(),
+    onRdp: vi.fn(),
     onEdit: vi.fn(),
     onCreds: vi.fn(),
     ...over,
@@ -112,6 +113,39 @@ describe("renderBottleGrid", () => {
     renderBottleGrid([row({ state: "up" })], false, new Map(), handlers({ onAction }));
     cell(document.querySelector(".grid-row")!, "action").click();
     expect(onAction).toHaveBeenCalledWith("office-a", "stop");
+  });
+
+  it("RDP отключён без работающей бутылки и TCP-проброса", () => {
+    mount();
+    renderBottleGrid([row({})], false, new Map(), handlers());
+    const rdp = cell(document.querySelector(".grid-row")!, "rdp");
+    expect(rdp.disabled).toBe(true);
+    expect(rdp.title).toContain("TCP-пробросом");
+  });
+
+  it("RDP использует актуальный порт даже после обновления существующей строки", () => {
+    mount();
+    const onRdp = vi.fn();
+    const grid = mount();
+    renderBottleGrid(
+      [row({ state: "up", forwards: [{ port: 59132, target: "10.10.20.3:54321" }] })],
+      false,
+      new Map(),
+      handlers({ onRdp }),
+    );
+    const item = grid.querySelector<HTMLElement>(".grid-row")!;
+    const rdp = cell(item, "rdp");
+    expect(rdp.disabled).toBe(false);
+    expect(rdp.title).toContain("127.0.0.1:59132");
+
+    renderBottleGrid(
+      [row({ state: "up", forwards: [{ port: 61234, target: "10.10.20.3:54321" }] })],
+      false,
+      new Map(),
+      handlers({ onRdp }),
+    );
+    cell(item, "rdp").click();
+    expect(onRdp).toHaveBeenCalledWith("office-a", 61234);
   });
 
   it("pending: кнопка со спиннером «ждите…», клики заблокированы", () => {

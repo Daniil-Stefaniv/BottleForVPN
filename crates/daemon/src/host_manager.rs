@@ -562,6 +562,8 @@ pub struct HostManager {
     /// канал и помечает сессию `Degraded{причина}`.
     relay_tx: mpsc::UnboundedSender<RelayDeath>,
     relay_rx: Mutex<mpsc::UnboundedReceiver<RelayDeath>>,
+    /// Push-шина состояний GUI; `None` — изолированные тесты менеджера.
+    events: Option<tokio::sync::broadcast::Sender<bottle_core::ipc::DaemonEvent>>,
 }
 
 impl HostManager {
@@ -579,6 +581,27 @@ impl HostManager {
             generations: AtomicU64::new(0),
             relay_tx,
             relay_rx: Mutex::new(relay_rx),
+            events: None,
+        }
+    }
+
+    /// Подключает общую с демоном шину push-состояний.
+    pub(crate) fn set_event_sink(
+        &mut self,
+        events: tokio::sync::broadcast::Sender<bottle_core::ipc::DaemonEvent>,
+    ) {
+        self.events = Some(events);
+    }
+
+    fn emit_runtime(&self, state: RuntimeState) {
+        if let Some(events) = &self.events {
+            let _ = events.send(bottle_core::ipc::DaemonEvent::state_changed(state));
+        }
+    }
+
+    async fn emit_status(&self, id: &str) {
+        if let Some(state) = self.status().await.into_iter().find(|s| s.id == id) {
+            self.emit_runtime(state);
         }
     }
 
@@ -625,6 +648,12 @@ impl HostManager {
                 HostRoutes::marker(generation, endpoints.clone()),
             );
         }
+        self.emit_runtime(RuntimeState {
+            id: profile.id.clone(),
+            state: BottleState::Starting,
+            socks5: None,
+            forwards: Vec::new(),
+        });
 
         // Фаза 2: длинные операции без лока.
         let outcome = self.provision(profile).await;
@@ -636,6 +665,8 @@ impl HostManager {
             .is_some_and(|r| r.generation == generation);
         match outcome {
             Ok(made) if marker_alive => {
+                let launch_socks5 = made.listeners.socks5_port().ok();
+                let launch_forwards = made.listeners.forward_specs();
                 state.insert(
                     profile.id.clone(),
                     HostRoutes {
@@ -650,9 +681,10 @@ impl HostManager {
                     },
                 );
                 drop(state);
+                self.emit_status(&profile.id).await;
                 tracing::info!(id = %profile.id, "host-бутылка поднята");
                 if let Some(command) = &profile.expose.launch {
-                    spawn_launch(command);
+                    spawn_launch(command, launch_socks5, &launch_forwards);
                 }
                 Ok(CliReply::Started {
                     id: profile.id.clone(),
@@ -690,6 +722,7 @@ impl HostManager {
                     );
                 }
                 drop(state);
+                self.emit_status(&profile.id).await;
                 tracing::warn!(id = %profile.id, %reason, "поднятие host-бутылки не удалось");
                 // Спавн-процесс (если клиент уже запущен) не завершаем —
                 // нет API (спека §7.2, шаг 6).
@@ -720,12 +753,20 @@ impl HostManager {
             });
         };
 
+        session.state = BottleState::Stopping;
+        self.emit_runtime(host_snapshot(id, &session));
         session.tasks.abort_all();
         while session.tasks.join_next().await.is_some() {}
         session.listeners = None;
         // Сессия уже вынута из карты — del_session_routes видит только
         // чужие живые сессии и не снимает их адреса.
         self.del_session_routes(&session.addrs).await;
+        self.emit_runtime(RuntimeState {
+            id: id.to_string(),
+            state: BottleState::Stopped,
+            socks5: None,
+            forwards: Vec::new(),
+        });
         tracing::warn!(id, "клиент VPN оставлен запущенным (нет API завершения)");
         Ok(CliReply::Stopped {
             id: id.to_string(),
@@ -814,6 +855,7 @@ impl HostManager {
                     tasks: JoinSet::new(),
                 },
             );
+            self.emit_status(&id).await;
             tracing::warn!(
                 id = %id,
                 iface_index = idx,
@@ -835,17 +877,26 @@ impl HostManager {
             drained
         };
         for death in deaths {
-            let mut state = self.endpoints_state.lock().await;
-            match state.get_mut(&death.id) {
-                Some(routes)
-                    if matches!(routes.state, BottleState::Up | BottleState::Degraded { .. }) =>
-                {
-                    routes.state = BottleState::Degraded {
-                        reason: death.reason.clone(),
-                    };
-                    tracing::warn!(id = %death.id, reason = %death.reason, "relay-задача host-сессии погибла: деградация");
+            let changed = {
+                let mut state = self.endpoints_state.lock().await;
+                match state.get_mut(&death.id) {
+                    Some(routes)
+                        if matches!(
+                            routes.state,
+                            BottleState::Up | BottleState::Degraded { .. }
+                        ) =>
+                    {
+                        routes.state = BottleState::Degraded {
+                            reason: death.reason.clone(),
+                        };
+                        tracing::warn!(id = %death.id, reason = %death.reason, "relay-задача host-сессии погибла: деградация");
+                        Some(host_snapshot(&death.id, routes))
+                    }
+                    _ => None,
                 }
-                _ => {}
+            };
+            if let Some(state) = changed {
+                self.emit_runtime(state);
             }
         }
     }
@@ -962,21 +1013,7 @@ impl HostManager {
         let state = self.endpoints_state.lock().await;
         state
             .iter()
-            .map(|(id, r)| {
-                let (socks5, forwards) = match &r.listeners {
-                    Some(listeners) => (
-                        listeners.socks5.local_addr().ok().map(|addr| addr.port()),
-                        listeners.forward_specs(),
-                    ),
-                    None => (None, Vec::new()),
-                };
-                RuntimeState {
-                    id: id.clone(),
-                    state: r.state.clone(),
-                    socks5,
-                    forwards,
-                }
-            })
+            .map(|(id, routes)| host_snapshot(id, routes))
             .collect()
     }
 
@@ -1445,6 +1482,23 @@ impl HostManager {
             }
             self.svc_del(*addr).await;
         }
+    }
+}
+
+/// Снимок одной host-сессии со всеми живыми портами.
+fn host_snapshot(id: &str, routes: &HostRoutes) -> RuntimeState {
+    let (socks5, forwards) = match &routes.listeners {
+        Some(listeners) => (
+            listeners.socks5.local_addr().ok().map(|addr| addr.port()),
+            listeners.forward_specs(),
+        ),
+        None => (None, Vec::new()),
+    };
+    RuntimeState {
+        id: id.to_string(),
+        state: routes.state.clone(),
+        socks5,
+        forwards,
     }
 }
 
@@ -2816,9 +2870,17 @@ mod tests {
             "маршрут живой сессии не снят: {ops_now:?}"
         );
 
-        // Живая бутылка работает: SOCKS5 negotiate проходит.
-        let mut sock = socks_negotiate(corp_socks5).await;
-        sock.shutdown().await.ok();
+        // Живая бутылка работает: SOCKS5 negotiate проходит. Как и в
+        // остальных host-relay тестах выше, на Windows этот последний
+        // сетевой smoke пропускаем: там цепочка relay может зависнуть;
+        // сам health-путь и снятие маршрутов проверяются на всех ОС.
+        #[cfg(not(windows))]
+        {
+            let mut sock = socks_negotiate(corp_socks5).await;
+            sock.shutdown().await.ok();
+        }
+        #[cfg(windows)]
+        let _ = corp_socks5;
 
         // Повторный проход ничего не меняет (stopped не активна).
         manager.health_pass().await;

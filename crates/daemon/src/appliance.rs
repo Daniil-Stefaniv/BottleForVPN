@@ -15,6 +15,7 @@ use std::fs;
 use std::io;
 use std::net::Ipv4Addr;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -31,6 +32,9 @@ use crate::error::DaemonError;
 /// Стандартное имя WSL-дистрибутива аплаенса (видно в `wsl -l`).
 pub const DISTRIBUTION: &str = "pogrebok";
 
+/// Отдельная glibc-дистрибуция для официальных пакетов КриптоПро NGate.
+pub const NGATE_DISTRIBUTION: &str = "pogrebok-ngate";
+
 /// Порт control-сервера агента внутри аплаенса (спека §4.3).
 pub const AGENT_PORT: u16 = 7777;
 
@@ -42,8 +46,9 @@ const VM_DIR_NAME: &str = "appliance-vm";
 const CONNECT_RETRY_STEP: Duration = Duration::from_millis(500);
 
 /// Таймаут ответа на запрос после handshake: `Up` поднимает туннель
-/// целиком (handshake WireGuard/OpenVPN) и длится десятки секунд.
-const REPLY_TIMEOUT: Duration = Duration::from_secs(35);
+/// целиком. Процессные коннекторы ждут интерфейс до 60 секунд, поэтому
+/// демон оставляет запас на диагностику и ответ агента.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(75);
 
 /// Размер токена в байтах до hex-кодирования (hex — 64 символа).
 const TOKEN_BYTES: usize = 32;
@@ -96,6 +101,51 @@ pub fn decode_wsl_output(bytes: &[u8]) -> String {
 pub trait WslRunner: Send + Sync {
     /// Выполняет `wsl <args>` и возвращает stdout (обрезанный по краям).
     async fn run(&self, args: &[&str], stdin: Option<Vec<u8>>) -> io::Result<String>;
+
+    /// Дистрибуция, которой принадлежит этот lifecycle. Нужна не только
+    /// для аргументов `wsl -d`, но и для разбора общего `wsl -l -q`.
+    fn distribution(&self) -> &'static str {
+        DISTRIBUTION
+    }
+}
+
+/// Перенаправляет существующий идемпотентный lifecycle appliance в другую
+/// WSL-дистрибуцию. Меняются только точные аргументы с именем дистрибуции;
+/// листинг, rootfs, токен и control-протокол остаются общими.
+pub struct DistributionWsl {
+    inner: Arc<dyn WslRunner>,
+    distribution: &'static str,
+}
+
+impl DistributionWsl {
+    pub fn new(inner: Arc<dyn WslRunner>, distribution: &'static str) -> Self {
+        Self {
+            inner,
+            distribution,
+        }
+    }
+}
+
+#[async_trait]
+impl WslRunner for DistributionWsl {
+    async fn run(&self, args: &[&str], stdin: Option<Vec<u8>>) -> io::Result<String> {
+        let mapped: Vec<String> = args
+            .iter()
+            .map(|arg| {
+                if *arg == DISTRIBUTION {
+                    self.distribution.to_string()
+                } else {
+                    (*arg).to_string()
+                }
+            })
+            .collect();
+        let refs: Vec<&str> = mapped.iter().map(String::as_str).collect();
+        self.inner.run(&refs, stdin).await
+    }
+
+    fn distribution(&self) -> &'static str {
+        self.distribution
+    }
 }
 
 /// Реальный исполнитель: `wsl.exe` на узле Windows.
@@ -282,7 +332,9 @@ async fn unregister_appliance(wsl: &dyn WslRunner) -> Result<(), DaemonError> {
             tracing::warn!(%error, "wsl --unregister не удался (дистрибуции нет?) — продолжаю");
         }
         match wsl.run(&["-l", "-q"], None).await {
-            Ok(listing) if !is_installed(&listing) => return Ok(()),
+            Ok(listing) if !is_distribution_installed(&listing, wsl.distribution()) => {
+                return Ok(())
+            }
             Ok(_) => {
                 tracing::warn!(attempt, "дистрибуция пережила unregister — повторяю")
             }
@@ -291,10 +343,11 @@ async fn unregister_appliance(wsl: &dyn WslRunner) -> Result<(), DaemonError> {
             }
         }
     }
+    let distribution = wsl.distribution();
     Err(DaemonError::Appliance(format!(
-        "не удалось снять регистрацию дистрибуции {DISTRIBUTION} — \
-         выполните `wsl --shutdown`, затем `wsl --unregister {DISTRIBUTION}` \
-         вручную и повторите `pogrebok upgrade`"
+        "не удалось снять регистрацию дистрибуции {distribution} — \
+         выполните `wsl --shutdown`, затем `wsl --unregister {distribution}` \
+         вручную и повторите обновление appliance"
     )))
 }
 
@@ -364,7 +417,7 @@ async fn provision_token(
     rootfs_tar: &Path,
 ) -> Result<String, DaemonError> {
     let listing = wsl.run(&["-l", "-q"], None).await?;
-    if is_installed(&listing) {
+    if is_distribution_installed(&listing, wsl.distribution()) {
         return local_token(wsl, data_root).await;
     }
 
@@ -389,21 +442,23 @@ async fn provision_token(
         // перепроверяем листинг — дистрибутив есть → используем её,
         // а не отправляем пользователя в `wsl --unregister`.
         let relisting = wsl.run(&["-l", "-q"], None).await.unwrap_or_default();
-        if is_installed(&relisting) {
+        if is_distribution_installed(&relisting, wsl.distribution()) {
             tracing::warn!(
                 error = %e,
                 "wsl --import отказал, но дистрибутив уже существует — используем её"
             );
             return local_token(wsl, data_root).await;
         }
+        let distribution = wsl.distribution();
         return Err(DaemonError::Appliance(format!(
-            "не удалось импортировать дистрибуцию {DISTRIBUTION}: {e}. \
+            "не удалось импортировать дистрибуцию {distribution}: {e}. \
              Если она уже существует (например, после прерванной установки), \
-             выполните `wsl --unregister {DISTRIBUTION}` и повторите, либо `pogrebok upgrade`"
+             выполните `wsl --unregister {distribution}` и повторите запуск, \
+             либо обновите соответствующий appliance"
         )));
     }
     tracing::info!(
-        distribution = DISTRIBUTION,
+        distribution = wsl.distribution(),
         "дистрибутив аплаенса импортирован"
     );
 
@@ -778,8 +833,14 @@ impl Decoder for AgentCodec {
 /// первому столбцу); сравнение точное, чтобы `my-pogrebok-2`
 /// не считался установленным аплаенсом.
 fn is_installed(listing: &str) -> bool {
+    is_distribution_installed(listing, DISTRIBUTION)
+}
+
+/// Вариант для выделенного appliance: `pogrebok` и `pogrebok-ngate`
+/// не должны считаться взаимозаменяемыми в общем листинге WSL.
+fn is_distribution_installed(listing: &str, distribution: &str) -> bool {
     listing.lines().any(|line| {
-        line.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}') == DISTRIBUTION
+        line.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}') == distribution
     })
 }
 
@@ -1149,6 +1210,57 @@ mod tests {
         wsl.token.set("local-token".to_string());
         let addr = spawn_fake_agent(scenario, wsl.token.clone()).await;
         (tmp, wsl, root, rootfs, addr)
+    }
+
+    #[tokio::test]
+    async fn distribution_wsl_maps_only_exact_name_and_owns_listing_check() {
+        let inner = Arc::new(FakeWsl::new(false));
+        let mapped = DistributionWsl::new(inner.clone(), NGATE_DISTRIBUTION);
+        assert_eq!(mapped.distribution(), NGATE_DISTRIBUTION);
+        assert!(is_distribution_installed(
+            "pogrebok\r\npogrebok-ngate\r\n",
+            NGATE_DISTRIBUTION
+        ));
+        assert!(!is_installed("pogrebok-ngate\r\n"));
+
+        mapped
+            .run(
+                &["-d", DISTRIBUTION, "--exec", "/bin/true"],
+                Some(b"stdin-preservation-check".to_vec()),
+            )
+            .await
+            .expect("wake перенаправлен");
+        mapped
+            .run(
+                &[
+                    "--import",
+                    DISTRIBUTION,
+                    r"C:\data\pogrebok",
+                    r"C:\ bundles\pogrebok-rootfs.tar.gz",
+                ],
+                None,
+            )
+            .await
+            .expect("import перенаправлен");
+
+        let calls = inner.calls();
+        assert_eq!(
+            calls[0].args(),
+            ["-d", NGATE_DISTRIBUTION, "--exec", "/bin/true"]
+        );
+        assert_eq!(
+            calls[0].stdin.as_deref(),
+            Some(b"stdin-preservation-check".as_slice())
+        );
+        assert_eq!(
+            calls[1].args(),
+            [
+                "--import",
+                NGATE_DISTRIBUTION,
+                r"C:\data\pogrebok",
+                r"C:\ bundles\pogrebok-rootfs.tar.gz",
+            ]
+        );
     }
 
     #[tokio::test]

@@ -1,5 +1,7 @@
 target/
 artifacts/
+dist/
+.tools/
 .idea/
 
 # v2 workflow
@@ -9,6 +11,8 @@ artifacts/
 
 # генерируется appliance/build-rootfs.sh из версии workspace
 appliance/overlay/etc/bottle-appliance-version
+# временные официальные proprietary .deb для NGate appliance
+appliance/.ngate-packages/
 
 # GUI (Tauri): node_modules и сборки
 gui/node_modules/

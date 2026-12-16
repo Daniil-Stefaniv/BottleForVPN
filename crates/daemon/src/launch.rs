@@ -6,6 +6,71 @@
 //! мини-shlex'ом (кавычки, экранированные пробелы), [`spawn_launch`]
 //! запускает результат без посредника shell.
 
+use bottle_core::protocol::ForwardPort;
+
+const SOCKS5_PLACEHOLDER: &str = "{socks5}";
+const FORWARD_PLACEHOLDER: &str = "{forward}";
+const TARGETED_FORWARD_PREFIX: &str = "{forward:";
+
+/// Подставляет фактические порты слушателей в команду `expose.launch`.
+///
+/// `{forward}` допустим только при одном пробросе; для нескольких нужен
+/// `{forward:host:port}`. Незнакомые плейсхолдеры сохраняются как обычный
+/// текст, поэтому существующие команды остаются обратно совместимыми.
+pub(crate) fn render_launch(
+    command: &str,
+    socks5: Option<u16>,
+    forwards: &[ForwardPort],
+) -> Result<String, String> {
+    let mut rendered = command.to_string();
+
+    if rendered.contains(SOCKS5_PLACEHOLDER) {
+        let port = socks5.ok_or_else(|| {
+            "плейсхолдер {socks5}: фактический SOCKS5-порт ещё не назначен".to_string()
+        })?;
+        rendered = rendered.replace(SOCKS5_PLACEHOLDER, &port.to_string());
+    }
+
+    if rendered.contains(FORWARD_PLACEHOLDER) {
+        let port = match forwards {
+            [forward] => forward.port,
+            [] => {
+                return Err(
+                    "плейсхолдер {forward}: в профиле нет ни одного TCP-проброса".to_string(),
+                )
+            }
+            _ => {
+                return Err(
+                    "плейсхолдер {forward} неоднозначен при нескольких пробросах; \
+                     используйте {forward:host:port}"
+                        .to_string(),
+                )
+            }
+        };
+        rendered = rendered.replace(FORWARD_PLACEHOLDER, &port.to_string());
+    }
+
+    let mut cursor = 0;
+    while let Some(relative_start) = rendered[cursor..].find(TARGETED_FORWARD_PREFIX) {
+        let start = cursor + relative_start;
+        let target_start = start + TARGETED_FORWARD_PREFIX.len();
+        let Some(relative_end) = rendered[target_start..].find('}') else {
+            return Err("незакрытый плейсхолдер {forward:host:port}".to_string());
+        };
+        let end = target_start + relative_end;
+        let target = rendered[target_start..end].to_string();
+        let forward = forwards
+            .iter()
+            .find(|forward| forward.target == target)
+            .ok_or_else(|| format!("плейсхолдер {{forward:{target}}}: такой проброс не найден"))?;
+        let replacement = forward.port.to_string();
+        rendered.replace_range(start..=end, &replacement);
+        cursor = start + replacement.len();
+    }
+
+    Ok(rendered)
+}
+
 /// Разбивает командную строку на аргументы (мини-shlex).
 ///
 /// Поддерживает одинарные и двойные кавычки — содержимое в кавычках не
@@ -103,12 +168,20 @@ pub(crate) fn split_command_line(line: &str) -> Vec<String> {
 }
 
 /// Запускает команду `expose.launch` после перехода бутылки в `up`
-/// (спека §7.1): argv из [`split_command_line`], вывод не ждём, ошибка
-/// запуска — только журнал (launch не является частью контракта `up`).
-pub(crate) fn spawn_launch(command: &str) {
-    let mut argv = split_command_line(command).into_iter();
+/// (спека §7.1): сначала подставляет фактические порты, затем строит argv
+/// из [`split_command_line`]. Вывод не ждём, ошибка подготовки или запуска —
+/// только журнал (launch не является частью контракта `up`).
+pub(crate) fn spawn_launch(command: &str, socks5: Option<u16>, forwards: &[ForwardPort]) {
+    let command = match render_launch(command, socks5, forwards) {
+        Ok(command) => command,
+        Err(error) => {
+            tracing::warn!(command = %command, %error, "не удалось подготовить launch");
+            return;
+        }
+    };
+    let mut argv = split_command_line(&command).into_iter();
     let Some(program) = argv.next() else {
-        tracing::warn!(command, "launch пуст — не запущен");
+        tracing::warn!(command = %command, "launch пуст — не запущен");
         return;
     };
     let mut process = std::process::Command::new(program);
@@ -121,8 +194,8 @@ pub(crate) fn spawn_launch(command: &str) {
         process.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     match process.spawn() {
-        Ok(child) => tracing::info!(command, pid = child.id(), "launch запущен"),
-        Err(error) => tracing::warn!(command, %error, "не удалось запустить launch"),
+        Ok(child) => tracing::info!(command = %command, pid = child.id(), "launch запущен"),
+        Err(error) => tracing::warn!(command = %command, %error, "не удалось запустить launch"),
     }
 }
 
@@ -137,6 +210,80 @@ mod tests {
             expected.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
             "строка {line:?}"
         );
+    }
+
+    fn forward(port: u16, target: &str) -> ForwardPort {
+        ForwardPort {
+            port,
+            target: target.to_string(),
+        }
+    }
+
+    #[test]
+    fn render_launch_substitutes_single_forward_port() {
+        let rendered = render_launch(
+            "mstsc /v:127.0.0.1:{forward}",
+            None,
+            &[forward(59132, "10.10.20.3:54321")],
+        )
+        .unwrap();
+        assert_eq!(rendered, "mstsc /v:127.0.0.1:59132");
+    }
+
+    #[test]
+    fn render_launch_substitutes_socks5_and_targeted_forward() {
+        let forwards = [
+            forward(53001, "10.10.20.3:54321"),
+            forward(53389, "10.20.30.15:3389"),
+        ];
+        let rendered = render_launch(
+            "client --proxy 127.0.0.1:{socks5} --server 127.0.0.1:{forward:10.20.30.15:3389}",
+            Some(53424),
+            &forwards,
+        )
+        .unwrap();
+        assert_eq!(
+            rendered,
+            "client --proxy 127.0.0.1:53424 --server 127.0.0.1:53389"
+        );
+    }
+
+    #[test]
+    fn render_launch_preserves_commands_without_known_placeholders() {
+        let command = r#"app --literal "{unknown}" --value 42"#;
+        let rendered = render_launch(command, None, &[]).unwrap();
+        assert_eq!(rendered, command);
+    }
+
+    #[test]
+    fn render_launch_rejects_ambiguous_or_missing_forward() {
+        let forwards = [
+            forward(53001, "10.10.20.3:54321"),
+            forward(53389, "10.20.30.15:3389"),
+        ];
+        let ambiguous = render_launch("app {forward}", None, &forwards).unwrap_err();
+        assert!(ambiguous.contains("неоднозначен"));
+        let missing = render_launch("app {forward:10.99.99.99:1}", None, &forwards).unwrap_err();
+        assert!(missing.contains("такой проброс не найден"));
+    }
+
+    #[test]
+    fn render_launch_uses_fresh_port_after_retry() {
+        let target = "10.10.20.3:54321";
+        let first = render_launch(
+            "mstsc /v:127.0.0.1:{forward}",
+            None,
+            &[forward(59132, target)],
+        )
+        .unwrap();
+        let retried = render_launch(
+            "mstsc /v:127.0.0.1:{forward}",
+            None,
+            &[forward(60140, target)],
+        )
+        .unwrap();
+        assert_eq!(first, "mstsc /v:127.0.0.1:59132");
+        assert_eq!(retried, "mstsc /v:127.0.0.1:60140");
     }
 
     #[test]

@@ -21,7 +21,15 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$GuiExePath,
 
-    [string]$OutDir = "artifacts"
+    # Необязательный отдельный rootfs NGate из официальных пакетов КриптоПро.
+    # По умолчанию ищется рядом с основным rootfs; его отсутствие не ломает
+    # portable для остальных протоколов.
+    [string]$NGateRootfsPath = "",
+
+    [string]$OutDir = "artifacts",
+
+    # Локальная разработка: оставить только dist/portable/Pogrebok без ZIP.
+    [switch]$NoArchive
 )
 
 $ErrorActionPreference = "Stop"
@@ -56,6 +64,17 @@ Copy-Item "target/release/pogrebok-svc.exe"    $layout
 Copy-Item $RootfsPath "$layout/appliance/pogrebok-rootfs.tar.gz"
 Copy-Item $GuiExePath "$layout/pogrebok-gui.exe"
 
+if ([string]::IsNullOrWhiteSpace($NGateRootfsPath)) {
+    $NGateRootfsPath = Join-Path (Split-Path -Parent $RootfsPath) "pogrebok-ngate-rootfs.tar.gz"
+}
+$ngateIncluded = Test-Path $NGateRootfsPath -PathType Leaf
+if ($ngateIncluded) {
+    Copy-Item $NGateRootfsPath "$layout/appliance/pogrebok-ngate-rootfs.tar.gz"
+    Write-Host "NGate appliance включён: $NGateRootfsPath"
+} else {
+    Write-Host "NGate appliance не найден; основной portable собирается без него"
+}
+
 # INSTALL.txt: русский, portable = env-only (спека §11).
 @(
     "Погребок $version — portable-вариант (без прав администратора)."
@@ -72,7 +91,12 @@ Copy-Item $GuiExePath "$layout/pogrebok-gui.exe"
     "    portable-вариант сам WSL не устанавливает."
     ""
     "Ограничения portable:"
-    "  - Только env-бутылки (WireGuard/OpenVPN в изолированных окружениях WSL)."
+    "  - Env: WireGuard, OpenVPN, OpenConnect, openfortivpn и snx-rs в WSL."
+    $(if ($ngateIncluded) {
+        "  - NGate: отдельный appliance/pogrebok-ngate-rootfs.tar.gz включён."
+    } else {
+        "  - NGate не включён: нужен appliance из ваших официальных пакетов КриптоПро."
+    })
     "  - Host-бутылки (фирменные VPN-клиенты) требуют службу маршрутов:"
     "    запустите от администратора  pogrebok-svc.exe --install"
     ""
@@ -84,7 +108,12 @@ Copy-Item $GuiExePath "$layout/pogrebok-gui.exe"
     "Диагностика: pogrebok doctor, pogrebok logs export."
 ) | Set-Content -Encoding UTF8 "$layout/INSTALL.txt"
 
-# ZIP + SHA256.
+if ($NoArchive) {
+    Write-Host "Готово: $layout (portable-папка, без ZIP)"
+    exit 0
+}
+
+# ZIP + SHA256 для релизного CI; локально используется -NoArchive.
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $zip = "$OutDir/Pogrebok-portable-$version-win-x64.zip"
 if (Test-Path $zip) { Remove-Item -Force $zip }

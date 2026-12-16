@@ -1,68 +1,98 @@
-# Апплайенс Погребка (Alpine rootfs)
+# Appliance Погребка
 
-Корневая файловая система для WSL2-дистрибутива, в котором живёт `bottle-agent`.
-После `wsl --import` агент стартует автоматически через boot-команду из
-`/etc/wsl.conf` и поднимает control-сервер на `0.0.0.0:7777`.
+Корневые файловые системы для WSL2-дистрибутивов, в которых живёт `bottle-agent`.
+После `wsl --import` агент стартует через boot-команду `/etc/wsl.conf` и поднимает
+control-сервер на `0.0.0.0:7777`. Демон и агент используют RPC **protocol v4**.
 
-## Состав
+## Основной Alpine appliance
 
-- **Alpine 3.22** (x86_64/musl) — базовый rootfs.
-- **Пакеты**: `wireguard-go`, `wireguard-tools`, `openvpn`, `iproute2`, `iptables`.
-- **`/bin/bottle-agent`** — агент (крейт `agent`, target `x86_64-unknown-linux-musl`),
-  подкоманды `serve` (с флагом `--boot`) и `relay`.
-- **`/etc/wsl.conf`** — boot-команда WSL:
+Дистрибуция WSL — `pogrebok`, артефакт — `artifacts/pogrebok-rootfs.tar.gz`.
 
-  ```ini
-  [boot]
-  command = /bin/bottle-agent serve --boot
-  ```
+Состав:
 
-- **`/etc/bottle-appliance-version`** — версия workspace (генерируется
-  `build-rootfs.sh` из `[workspace.package].version` корневого `Cargo.toml`;
-  совпадает с `CARGO_PKG_VERSION` агента в `HelloAck.appliance_version`).
+- **Alpine 3.22** (x86_64/musl);
+- `wireguard-go`, `wireguard-tools`, `openvpn`, `openconnect`;
+- **openfortivpn 1.24.2**, собранный из закреплённого upstream-тега;
+- **snx-rs 6.7.0**, статический musl-бинарник с vendored OpenSSL/SQLite;
+- `ppp`, `iproute2`, `iptables` (legacy backend) и CA-сертификаты;
+- `/bin/bottle-agent`, `/etc/wsl.conf`, `/etc/bottle-appliance-version`.
 
-## Сборка
+Сборка (нужны Docker с `linux/amd64` и доступ к upstream-источникам):
 
 ```bash
-./appliance/build-rootfs.sh
+bash appliance/build-rootfs.sh
 ```
 
-Скрипт (требуется docker; локально — Colima, в CI — ubuntu): генерирует
-version-файл, собирает multi-stage образ `pogrebok-appliance:latest`
-под `--platform linux/amd64`, гоняет smoke-проверку и экспортирует rootfs
-контейнера в **`artifacts/pogrebok-rootfs.tar.gz`** (путь и размер
-печатается в конце). CI-джоба `appliance-build` загружает артефакт тем же
-скриптом.
+Скрипт собирает `pogrebok-appliance:latest`, проверяет запуск агента и
+`--version` всех четырёх процессных VPN-клиентов (`openvpn`, `openconnect`,
+`openfortivpn`, `snx-rs`), затем атомарно экспортирует rootfs. Smoke проверяет
+наличие и запуск бинарников, но не подключение к реальному VPN-шлюзу.
 
-## Ручная проверка на Windows
+## Отдельный КриптоПро NGate appliance
+
+Дистрибуция WSL — `pogrebok-ngate`, артефакт —
+`artifacts/pogrebok-ngate-rootfs.tar.gz`. База — **Debian 12 (glibc)**, потому
+что официальные пакеты КриптоПро нельзя заменить Alpine/musl-совместимыми.
+
+В репозитории нет проприетарных пакетов, лицензий и сертификатов. Пользователь
+должен по своей лицензии получить официальные **КриптоПро CSP** и
+**cprongate-console** для `linux/amd64`, распаковать их `.deb` в отдельный
+каталог и передать его скрипту:
+
+```bash
+bash appliance/build-ngate-rootfs.sh /путь/к/распакованным-deb
+```
+
+Скрипт намеренно завершается с инструкцией, если каталог не указан или в нём
+нет одновременно пакетов CSP и консольного NGate. На время Docker build пакеты
+копируются в `appliance/.ngate-packages/` (каталог исключён из Git) и сразу
+после сборки удаляются оттуда. Права на распространение готового rootfs
+определяются лицензиями КриптоПро.
+
+Smoke проверяет агент, сетевые утилиты и наличие
+`/opt/cprongate/ngateconsoleclient`. Автоматический ввод пароля через stdin и
+создание интерфейса необходимо дополнительно проверить на конкретной версии
+официального клиента и реальном шлюзе; сертификатный неинтерактивный вход
+предпочтителен.
+
+## Установка и обновление rootfs
+
+Демон ищет основной rootfs в `<data>/appliance/`, затем рядом с exe в
+`appliance/`. NGate rootfs должен называться `pogrebok-ngate-rootfs.tar.gz` и
+лежать рядом с основным. Без него остальные протоколы работают, а запуск
+NGate выдаёт понятную ошибку со ссылкой на скрипт сборки.
+
+После смены RPC до v4 основной appliance обновляется один раз:
+
+```powershell
+pogrebok.exe upgrade
+```
+
+Профили и зашифрованная БД не удаляются. При обычных последующих стартах
+существующая дистрибуция переиспользуется, повторный импорт не выполняется.
+
+Для ручной проверки основного образа:
 
 ```powershell
 wsl --import pogrebok <каталог-для-distro> artifacts\pogrebok-rootfs.tar.gz
 wsl -d pogrebok -- cat /etc/bottle-appliance-version
-# control-сервер: wsl -d pogrebok -- netstat -tln  (0.0.0.0:7777)
-wsl --unregister pogrebok   # удалить по окончании
+wsl --unregister pogrebok
 ```
 
-Токен control-протокола лежит в дистрибутиве в `/etc/bottle-agent/token`.
-
-## Куда rootfs попадает в дистрибутивы (M3)
-
-- **MSI**: `ProgramFiles\Pogrebok\appliance\pogrebok-rootfs.tar.gz` —
-  демон находит его через цепочку разрешения `<data>/appliance/` →
-  `<каталог exe>/appliance/` (`resolve_rootfs` в
-  `crates/daemon/src/main.rs`); копирование в каталог данных не нужно.
-- **Portable** (`scripts/build-portable.ps1`, Windows/CI): rootfs лежит
-  рядом с exe в `Pogrebok/appliance/` — тот же второй приоритет
-  цепочки; права администратора не нужны.
+Токен control-протокола лежит в дистрибутиве в `/etc/bottle-agent/token`;
+выводить его в журнал или передавать третьим лицам нельзя.
 
 ## Portable-сборка
 
 ```powershell
-powershell -File scripts/build-portable.ps1 -RootfsPath artifacts\pogrebok-rootfs.tar.gz
+powershell -File scripts/build-portable.ps1 `
+  -RootfsPath artifacts\pogrebok-rootfs.tar.gz `
+  -GuiExePath gui\src-tauri\target\release\pogrebok-gui.exe `
+  -NoArchive
 ```
 
-Собирает release-бинарники (msvc), раскладывает `pogrebok-gui.exe`/
-`pogrebok.exe`/`pogrebok-daemon.exe`/`pogrebok-svc.exe` + `appliance/` +
-русский `INSTALL.txt` и упаковывает в
-`artifacts/Pogrebok-portable-<version>-win-x64.zip` (+ `.sha256`).
-Версия читается из `[workspace.package].version` (cargo metadata).
+Если рядом с основным rootfs есть `pogrebok-ngate-rootfs.tar.gz`, portable
+копирует и его. Можно задать путь явно параметром `-NGateRootfsPath`.
+Отсутствие NGate appliance не мешает собрать portable для остальных протоколов.
+Локальная разработка использует `-NoArchive`: результат — только
+`dist/portable/Pogrebok/`, без ZIP.

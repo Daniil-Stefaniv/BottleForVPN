@@ -165,6 +165,9 @@ function renderAll(rows: BottleRow[]): void {
     onAction: (id, action) => {
       void performBottleAction(id, action);
     },
+    onRdp: (id, port) => {
+      void performRdpLaunch(id, port);
+    },
     onEdit: (id) => {
       const row = rowsCache.find((item) => item.id === id);
       gui()
@@ -326,6 +329,15 @@ export async function performBottleAction(
   } finally {
     pendingActions.delete(id);
     renderAll(rowsCache);
+  }
+}
+
+/** Открывает системный RDP-клиент на порту, полученном из живого StateChanged. */
+export async function performRdpLaunch(id: string, port: number): Promise<void> {
+  try {
+    await gui().launchRdp(id, port);
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : String(error));
   }
 }
 

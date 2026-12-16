@@ -306,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "bottle-core"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "dirs 5.0.1",
@@ -2669,7 +2669,7 @@ dependencies = [
 
 [[package]]
 name = "pogrebok-gui"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "bottle-core",
  "bytes",

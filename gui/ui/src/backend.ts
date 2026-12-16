@@ -23,6 +23,8 @@ export interface GuiApi {
   daemonConnect(): Promise<void>;
   startBottle(id: string): Promise<void>;
   stopBottle(id: string): Promise<void>;
+  /** Открыть системный MSTSC на актуальном локальном TCP-пробросе. */
+  launchRdp(id: string, port: number): Promise<void>;
   /** Shutdown демону: бутылки останавливаются, демон завершается. */
   stopDaemon(): Promise<void>;
   /** Статистика демона; throw — демон недоступен. */

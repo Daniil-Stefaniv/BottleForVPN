@@ -1,7 +1,7 @@
 //! Тонкий слой путей каталога данных демона (0.3). Дискового хранилища
 //! профилей больше нет (профили живут в БД GUI и в памяти демона) —
 //! на диске остаются только служебные файлы демона: `appliance-token`,
-//! `generation-seed`, журналы `logs/`, каталог VM `vm/`.
+//! сеансовый `gui-token`, `generation-seed`, журналы `logs/`, каталог VM `vm/`.
 
 use std::fs;
 use std::io::{self, Write};
@@ -21,6 +21,34 @@ pub fn open_data_dir(root: &Path) -> io::Result<()> {
 /// Путь к файлу токена аплаенса (`<data>/appliance-token`).
 pub fn appliance_token_path(root: &Path) -> PathBuf {
     root.join("appliance-token")
+}
+
+/// Файл сеансового токена GUI. Создаётся демоном до открытия канала
+/// управления и удаляется при штатном завершении процесса.
+pub struct GuiTokenFile {
+    path: PathBuf,
+}
+
+impl GuiTokenFile {
+    pub fn create(root: &Path, token: &str) -> io::Result<Self> {
+        let path = root.join(bottle_core::ipc::GUI_TOKEN_FILE);
+        // После аварийного завершения мог остаться старый файл. На Windows
+        // rename не заменяет существующую цель, поэтому сначала убираем её:
+        // канал управления ещё не открыт, окна без токена для GUI нет.
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        atomic_write(&path, token.as_bytes())?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for GuiTokenFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 /// Каталог журналов демона (`<data>/logs`).
@@ -98,6 +126,21 @@ mod tests {
         assert!(root.is_dir());
         assert!(logs_dir(&root).is_dir());
         assert_eq!(appliance_token_path(&root), root.join("appliance-token"));
+    }
+
+    #[test]
+    fn gui_token_replaces_stale_file_and_is_removed_on_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("data");
+        open_data_dir(&root).unwrap();
+        let path = root.join(bottle_core::ipc::GUI_TOKEN_FILE);
+        fs::write(&path, b"stale").unwrap();
+        let token = (0..64).map(|_| 'a').collect::<String>();
+
+        let file = GuiTokenFile::create(&root, &token).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), token);
+        drop(file);
+        assert!(!path.exists());
     }
 
     #[cfg(unix)]

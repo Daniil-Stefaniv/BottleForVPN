@@ -145,6 +145,16 @@ async fn run_subscription<R, W>(
     W: AsyncWrite + Unpin,
 {
     let mut rx = daemon.events.subscribe();
+    // Подписка создаётся ДО снимка: переход во время чтения status не
+    // теряется, а окажется следующим broadcast-кадром после снимка.
+    if let Some(manager) = &daemon.manager {
+        for state in manager.status().await {
+            let event = bottle_core::ipc::DaemonEvent::state_changed(state);
+            if send_value(write_half, &event).await.is_err() {
+                return;
+            }
+        }
+    }
     loop {
         tokio::select! {
             event = rx.recv() => match event {

@@ -2,6 +2,8 @@
 // Имена полей и варианты — ровно как на проводе serde (golden-тесты Task 1
 // запинили форму: внешний тег CamelCase, поля snake_case).
 
+import type { TunnelProtocol } from "./protocols";
+
 /** Результат команды-посредника run_bottle. */
 export interface BottleOutput {
   stdout: string;
@@ -79,6 +81,8 @@ export interface BottleEditorDataWire {
   has_credentials: boolean;
   /** Текст конфига уже в БД (edit без нового файла сохранит его). */
   has_config: boolean;
+  /** Сам текст для конструктора; доступен только в разблокированном редакторе. */
+  config_text: string | null;
 }
 
 /** Контекст открытого редактора (команда `editor_context`). */
@@ -95,8 +99,10 @@ export interface SaveBottleArgsWire {
   name: string;
   kind: "env" | "host";
   is_edit: boolean;
-  protocol?: "wireguard" | "openvpn";
+  protocol?: TunnelProtocol;
   config_path?: string;
+  /** Текст, созданный формой; config_path имеет приоритет. */
+  config_text?: string;
   client?: string;
   args?: string;
   endpoints?: string[];
@@ -136,7 +142,7 @@ export interface CheckItem {
 }
 
 export type VpnConfigWire =
-  | { protocol: "wireguard" | "openvpn"; config: string }
+  | { protocol: TunnelProtocol; config: string }
   | {
       client: string;
       args?: string;

@@ -31,7 +31,8 @@ pub struct Daemon {
     pub wsl: Option<Arc<dyn appliance::WslRunner>>,
     /// Тарболл rootfs для пере-импорта аплаенса (`upgrade`).
     pub rootfs: Option<PathBuf>,
-    /// Токен авторизации GUI (аргумент `--gui-token`).
+    /// Токен авторизации GUI (аргумент `--gui-token`), также публикуемый
+    /// на время работы в `<data>/gui-token` для переподключения нового GUI.
     pub gui_token: String,
     /// Шина событий для подписчиков (`Subscribe`).
     pub events: tokio::sync::broadcast::Sender<bottle_core::ipc::DaemonEvent>,
@@ -170,6 +171,10 @@ pub async fn serve_daemon(
     // и токен аплаенса); хранилища профилей на диске в 0.3 нет — на диске
     // только служебные файлы демона (см. `paths`).
     paths::open_data_dir(&data_dir)?;
+    // Новый GUI читает этот файл и подключается к уже работающему демону.
+    // Файл удаляется при штатном завершении; при следующем запуске демона
+    // токен всё равно заменяется новым случайным значением.
+    let _gui_token_file = paths::GuiTokenFile::create(&data_dir, &gui_token)?;
     let data_root = data_dir.clone();
     println!("Демон Погребка запущен");
     println!("Каталог данных: {}", data_root.display());

@@ -1,9 +1,10 @@
 // Сетка бутылок главного окна (0.3, макет v5): единая сетка
-// `minmax(0,1fr) 86px 74px 86px 110px` — бутылка · статус · старт/стоп ·
-// изменить · логин и пароль. Merge профилей БД с рантайм-событиями
+// `minmax(0,1fr) 86px 64px 74px 86px 110px` — бутылка · статус · RDP ·
+// старт/стоп · изменить · логин и пароль. Merge профилей БД с рантайм-событиями
 // демона по id; точечное обновление DOM по data-bottle-id (узлы живут
 // между событиями — фокус и hover не сбрасываются).
 
+import { protocolLabel, protocolSupportsCredentials } from "./protocols";
 import type {
   BottleListRowWire,
   BottleStateWire,
@@ -15,7 +16,7 @@ export interface BottleRow {
   id: string;
   name: string;
   kind: "env" | "host";
-  /** Протокол env-бутылки ("wireguard"/"openvpn"); у host — null. */
+  /** Проводное имя протокола env-бутылки; у host — null. */
   protocol: string | null;
   /** Сохранены ли логин/пароль в хранилище. */
   hasCredentials: boolean;
@@ -114,6 +115,8 @@ export type BottleAction = "start" | "stop";
 
 export interface GridHandlers {
   onAction: (id: string, action: BottleAction) => void;
+  /** Порт берётся из data-атрибута кнопки при клике, а не из старого DOM-узла. */
+  onRdp: (id: string, port: number) => void;
   onEdit: (id: string) => void;
   /** «Логин и пароль» (пункт 9): окно обновления кредов. */
   onCreds: (id: string) => void;
@@ -126,7 +129,7 @@ export function rowMeta(row: BottleRow, daemonDown: boolean): string {
   }
   const parts: string[] = [];
   if (row.kind === "env") {
-    parts.push(row.protocol === "openvpn" ? "OpenVPN" : "WireGuard");
+    parts.push(protocolLabel(row.protocol));
   } else {
     parts.push("host-клиент");
   }
@@ -139,7 +142,7 @@ export function rowMeta(row: BottleRow, daemonDown: boolean): string {
   if (row.reason !== undefined) {
     parts.push(row.reason);
   }
-  if (row.protocol === "openvpn" && row.hasCredentials) {
+  if (protocolSupportsCredentials(row.protocol) && row.hasCredentials) {
     parts.push("сохранён логин/пароль");
   }
   return parts.join(" · ");
@@ -216,6 +219,18 @@ function buildGridRow(row: BottleRow, handlers: GridHandlers): HTMLElement {
   pill.className = "pill pill-down";
   pill.dataset.role = "state";
 
+  const rdp = document.createElement("button");
+  rdp.type = "button";
+  rdp.className = "grid-btn";
+  rdp.dataset.role = "rdp";
+  rdp.textContent = "RDP";
+  rdp.addEventListener("click", () => {
+    const port = Number(rdp.dataset.port);
+    if (Number.isInteger(port) && port > 0) {
+      handlers.onRdp(row.id, port);
+    }
+  });
+
   const action = document.createElement("button");
   action.type = "button";
   action.dataset.role = "action";
@@ -238,7 +253,7 @@ function buildGridRow(row: BottleRow, handlers: GridHandlers): HTMLElement {
   creds.textContent = "Логин и пароль";
   creds.addEventListener("click", () => handlers.onCreds(row.id));
 
-  item.append(main, pill, action, edit, creds);
+  item.append(main, pill, rdp, action, edit, creds);
   return item;
 }
 
@@ -265,6 +280,25 @@ function updateGridRow(
       pill.title = row.reason;
     } else {
       pill.removeAttribute("title");
+    }
+  }
+
+  const rdp = item.querySelector<HTMLButtonElement>("[data-role=rdp]");
+  if (rdp !== null) {
+    const running = row.state === "up" || row.state === "degraded";
+    const forward = row.forwards[0];
+    const available = !daemonDown && running && forward !== undefined;
+    rdp.disabled = !available;
+    rdp.classList.toggle("off", !available);
+    if (available) {
+      rdp.dataset.port = String(forward.port);
+      rdp.title = `127.0.0.1:${forward.port} → ${forward.target}`;
+    } else {
+      delete rdp.dataset.port;
+      rdp.title =
+        row.forwards.length === 0
+          ? "Сначала поднимите бутылку с TCP-пробросом"
+          : "RDP доступен только для работающей бутылки";
     }
   }
 

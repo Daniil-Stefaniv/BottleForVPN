@@ -52,7 +52,9 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinSet;
 
-use crate::appliance::{ensure_appliance, ApplianceHandle, WslRunner};
+use crate::appliance::{
+    ensure_appliance, ApplianceHandle, DistributionWsl, WslRunner, NGATE_DISTRIBUTION,
+};
 use crate::error::DaemonError;
 use crate::host_manager::{HostManager, HostParts, HostTiming};
 use crate::paths::atomic_write;
@@ -89,10 +91,22 @@ pub trait AgentConnect: Send + Sync {
     /// Устанавливает соединение с агентом (handshake включён).
     async fn connect(&self) -> Result<ApplianceHandle, DaemonError>;
 
+    /// Соединение с appliance, необходимым конкретному протоколу. По
+    /// умолчанию все протоколы используют основной — так тестовые и
+    /// альтернативные backend'ы не обязаны знать о выделенном NGate VM.
+    async fn connect_for(&self, _protocol: TunnelProtocol) -> Result<ApplianceHandle, DaemonError> {
+        self.connect().await
+    }
+
     /// Жив ли агент: контрольное соединение и опрос `Status` без id.
     /// Используется health-циклом (T11, спека §9); `false` — умер или
     /// недоступен (WSL выключен, сон хоста, рестарт VM).
     async fn alive(&self) -> bool;
+
+    /// Health-проба appliance конкретного протокола.
+    async fn alive_for(&self, _protocol: TunnelProtocol) -> bool {
+        self.alive().await
+    }
 }
 
 /// Продакшн-подключение: [`ensure_appliance`] — импорт дистрибутива,
@@ -104,6 +118,8 @@ pub struct RealAgentConnect {
     data_root: PathBuf,
     /// Тарболл rootfs для `wsl --import` свежей установки.
     rootfs_tar: PathBuf,
+    /// Отдельный Debian rootfs с официальными пакетами NGate/CSP.
+    ngate_rootfs_tar: PathBuf,
     /// Таймаут соединения с агентом.
     connect_timeout: Duration,
 }
@@ -116,12 +132,34 @@ impl RealAgentConnect {
         rootfs_tar: PathBuf,
         connect_timeout: Duration,
     ) -> Self {
+        let ngate_rootfs_tar = rootfs_tar.with_file_name("pogrebok-ngate-rootfs.tar.gz");
         Self {
             wsl,
             data_root,
             rootfs_tar,
+            ngate_rootfs_tar,
             connect_timeout,
         }
+    }
+
+    async fn connect_ngate(&self) -> Result<ApplianceHandle, DaemonError> {
+        if !self.ngate_rootfs_tar.is_file() {
+            return Err(DaemonError::Appliance(format!(
+                "NGate appliance не найден: {}. Соберите его из официальных пакетов \
+                 КриптоПро CSP и cprongate-console (appliance/build-ngate-rootfs.sh)",
+                self.ngate_rootfs_tar.display()
+            )));
+        }
+        let data_root = self.data_root.join("ngate-appliance");
+        crate::paths::open_data_dir(&data_root)?;
+        let wsl = DistributionWsl::new(Arc::clone(&self.wsl), NGATE_DISTRIBUTION);
+        ensure_appliance(
+            &wsl,
+            &data_root,
+            &self.ngate_rootfs_tar,
+            self.connect_timeout,
+        )
+        .await
     }
 }
 
@@ -137,11 +175,23 @@ impl AgentConnect for RealAgentConnect {
         .await
     }
 
+    async fn connect_for(&self, protocol: TunnelProtocol) -> Result<ApplianceHandle, DaemonError> {
+        if protocol == TunnelProtocol::Ngate {
+            self.connect_ngate().await
+        } else {
+            self.connect().await
+        }
+    }
+
     async fn alive(&self) -> bool {
-        match self.connect().await {
+        self.alive_for(TunnelProtocol::WireGuard).await
+    }
+
+    async fn alive_for(&self, protocol: TunnelProtocol) -> bool {
+        match self.connect_for(protocol).await {
             Ok(mut handle) => handle.alive().await,
             Err(error) => {
-                tracing::debug!(%error, "health-проба агента не удалась");
+                tracing::debug!(%error, ?protocol, "health-проба агента не удалась");
                 false
             }
         }
@@ -274,9 +324,9 @@ fn real_relay_serve() -> RelayServe {
 /// слушатель: порт занят, пока слушатель жив).
 ///
 /// Резерв хранится std-слушателями в неблокирующем режиме: задача
-/// проброса получает кроссплатформенный дубликат (`try_clone`: dup на
-/// unix, дубликат хендла сокета на Windows — режим сохраняется) и
-/// оборачивает его в tokio через `from_std`; оригинал остаётся здесь.
+/// проброса получает исходный слушатель и оборачивает его в tokio через
+/// `from_std`; здесь остаётся неpolling-дубликат `try_clone` для хранения
+/// адреса и удержания резерва. Так accept надёжно работает и на Windows.
 pub struct HostListeners {
     /// Слушатель SOCKS5; порт — из `local_addr`.
     pub socks5: StdTcpListener,
@@ -374,12 +424,29 @@ impl BottleManager {
         }
     }
 
+    /// Push-снимок состояния для сетки GUI (отдельно от событий журнала).
+    fn emit_runtime(&self, state: RuntimeState) {
+        if let Some((events, _)) = &self.events {
+            let _ = events.send(bottle_core::ipc::DaemonEvent::state_changed(state));
+        }
+    }
+
+    /// Публикует текущее состояние одной бутылки после перехода.
+    async fn emit_status(&self, id: &str) {
+        if let Some(state) = self.status().await.into_iter().find(|s| s.id == id) {
+            self.emit_runtime(state);
+        }
+    }
+
     /// Подключает фаннел событийного журнала (шина демона + файл).
     pub fn with_event_sink(
         mut self,
         events: tokio::sync::broadcast::Sender<bottle_core::ipc::DaemonEvent>,
         log: crate::logging::SharedEventLog,
     ) -> Self {
+        Arc::get_mut(&mut self.host)
+            .expect("host-менеджер ещё не клонирован до подключения событий")
+            .set_event_sink(events.clone());
         self.events = Some((events, log));
         self
     }
@@ -502,6 +569,38 @@ impl BottleManager {
         });
     }
 
+    /// Проверяет только те appliance, где есть активные бутылки. Смешанный
+    /// набор основной + NGate считается здоровым, когда отвечают оба VM.
+    async fn active_appliances_alive(&self) -> bool {
+        let active_ids: Vec<String> = {
+            let runtime = self.runtime.lock().await;
+            runtime
+                .iter()
+                .filter(|(_, entry)| is_active(&entry.state))
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        let (main_needed, ngate_needed) = {
+            let registry = self.registry.read().expect("реестр профилей");
+            let mut main_needed = false;
+            let mut ngate_needed = false;
+            for id in active_ids {
+                let protocol = registry.get(&id).and_then(|full| match full.profile.vpn {
+                    VpnConfig::Env { protocol, .. } => Some(protocol),
+                    VpnConfig::Host { .. } => None,
+                });
+                if protocol == Some(TunnelProtocol::Ngate) {
+                    ngate_needed = true;
+                } else {
+                    main_needed = true;
+                }
+            }
+            (main_needed, ngate_needed)
+        };
+        (!main_needed || self.connect.alive_for(TunnelProtocol::WireGuard).await)
+            && (!ngate_needed || self.connect.alive_for(TunnelProtocol::Ngate).await)
+    }
+
     /// Один проход цикла живучести (T11, спека §9):
     ///
     /// 1. Смерти relay-задач env- и host-бутылок → `Degraded{причина}`
@@ -540,7 +639,7 @@ impl BottleManager {
         {
             return;
         }
-        if self.connect.alive().await {
+        if self.active_appliances_alive().await {
             if !health.agent_up {
                 health.agent_up = true;
                 health.attempts = 0;
@@ -573,15 +672,23 @@ impl BottleManager {
     async fn degrade_env_bottles(&self) {
         const REASON: &str =
             "агент аплаенса не отвечает (WSL не работает?); авто-восстановление продолжается";
-        let mut runtime = self.runtime.lock().await;
-        for (id, entry) in runtime.iter_mut() {
-            if matches!(entry.state, BottleState::Up | BottleState::Degraded { .. }) {
-                entry.state = BottleState::Degraded {
-                    reason: REASON.to_string(),
-                };
-                entry.health_degraded = true;
-                tracing::warn!(id = %id, "бутылка деградирована: агент аплаенса недоступен");
+        let changed: Vec<RuntimeState> = {
+            let mut runtime = self.runtime.lock().await;
+            let mut changed = Vec::new();
+            for (id, entry) in runtime.iter_mut() {
+                if matches!(entry.state, BottleState::Up | BottleState::Degraded { .. }) {
+                    entry.state = BottleState::Degraded {
+                        reason: REASON.to_string(),
+                    };
+                    entry.health_degraded = true;
+                    changed.push(runtime_snapshot(id, entry));
+                    tracing::warn!(id = %id, "бутылка деградирована: агент аплаенса недоступен");
+                }
             }
+            changed
+        };
+        for state in changed {
+            self.emit_runtime(state);
         }
     }
 
@@ -632,6 +739,7 @@ impl BottleManager {
                                 tasks: JoinSet::new(),
                             },
                         );
+                        self.emit_status(&id).await;
                         tracing::warn!(id = %id, %error, "восстановление бутылки не удалось");
                         let mut ctx = serde_json::Map::new();
                         ctx.insert("id".to_string(), id.clone().into());
@@ -658,19 +766,28 @@ impl BottleManager {
             drained
         };
         for death in deaths {
-            let mut runtime = self.runtime.lock().await;
-            match runtime.get_mut(&death.id) {
-                Some(entry)
-                    if matches!(entry.state, BottleState::Up | BottleState::Degraded { .. }) =>
-                {
-                    entry.state = BottleState::Degraded {
-                        reason: death.reason.clone(),
-                    };
-                    tracing::warn!(id = %death.id, reason = %death.reason, "relay-задача погибла: бутылка деградирована");
+            let changed = {
+                let mut runtime = self.runtime.lock().await;
+                match runtime.get_mut(&death.id) {
+                    Some(entry)
+                        if matches!(
+                            entry.state,
+                            BottleState::Up | BottleState::Degraded { .. }
+                        ) =>
+                    {
+                        entry.state = BottleState::Degraded {
+                            reason: death.reason.clone(),
+                        };
+                        tracing::warn!(id = %death.id, reason = %death.reason, "relay-задача погибла: бутылка деградирована");
+                        Some(runtime_snapshot(&death.id, entry))
+                    }
+                    // Остановленную/упавшую бутылку смерть её задачи не
+                    // оживляет и не перезаписывает её состояние.
+                    _ => None,
                 }
-                // Остановленную/упавшую бутылку смерть её задачи не
-                // оживляет и не перезаписывает её состояние.
-                _ => {}
+            };
+            if let Some(state) = changed {
+                self.emit_runtime(state);
             }
         }
     }
@@ -774,6 +891,12 @@ impl BottleManager {
                 },
             );
         }
+        self.emit_runtime(RuntimeState {
+            id: id.to_string(),
+            state: BottleState::Starting,
+            socks5: None,
+            forwards: Vec::new(),
+        });
 
         // Фаза 2: длинные операции без лока; instance-поколение этого
         // старта сопровождает Up (агент сохранит его с бутылкой).
@@ -794,6 +917,7 @@ impl BottleManager {
                     .local_addr()
                     .ok()
                     .map(|addr| addr.port());
+                let launch_forwards = made.listeners.forward_specs();
                 runtime.insert(
                     id.to_string(),
                     Runtime {
@@ -805,13 +929,14 @@ impl BottleManager {
                     },
                 );
                 drop(runtime);
+                self.emit_status(id).await;
                 tracing::info!(id, "бутылка поднята");
                 let mut ctx = serde_json::Map::new();
                 ctx.insert("id".to_string(), id.into());
                 ctx.insert("port".to_string(), socks5_port.unwrap_or_default().into());
                 self.emit_event("bottle.up", ctx);
                 if let Some(command) = &profile.expose.launch {
-                    crate::launch::spawn_launch(command);
+                    crate::launch::spawn_launch(command, socks5_port, &launch_forwards);
                 }
                 Ok(CliReply::Started { id: id.to_string() })
             }
@@ -860,6 +985,7 @@ impl BottleManager {
                     );
                 }
                 drop(runtime);
+                self.emit_status(id).await;
                 tracing::warn!(id, %reason, "поднятие бутылки не удалось");
                 let mut ctx = serde_json::Map::new();
                 ctx.insert("id".to_string(), id.into());
@@ -949,6 +1075,7 @@ impl BottleManager {
             });
         };
         runtime.state = BottleState::Stopping;
+        self.emit_runtime(runtime_snapshot(id, &runtime));
 
         // Down несёт поколение вынутой записи — опускаем именно свою
         // бутылку (чужую агент отвергнет STALE_INSTANCE).
@@ -963,6 +1090,12 @@ impl BottleManager {
             // Результат (в т.ч. cancellation) не важен — ждём завершения.
         }
         runtime.listeners = None;
+        self.emit_runtime(RuntimeState {
+            id: id.to_string(),
+            state: BottleState::Stopped,
+            socks5: None,
+            forwards: Vec::new(),
+        });
         tracing::info!(id, "бутылка остановлена");
         Ok(CliReply::Stopped {
             id: id.to_string(),
@@ -976,21 +1109,7 @@ impl BottleManager {
         let runtime = self.runtime.lock().await;
         let mut bottles: Vec<RuntimeState> = runtime
             .iter()
-            .map(|(id, r)| {
-                let (socks5, forwards) = match &r.listeners {
-                    Some(listeners) => (
-                        listeners.socks5.local_addr().ok().map(|addr| addr.port()),
-                        listeners.forward_specs(),
-                    ),
-                    None => (None, Vec::new()),
-                };
-                RuntimeState {
-                    id: id.clone(),
-                    state: r.state.clone(),
-                    socks5,
-                    forwards,
-                }
-            })
+            .map(|(id, entry)| runtime_snapshot(id, entry))
             .collect();
         drop(runtime);
         bottles.extend(self.host.status().await);
@@ -1039,7 +1158,7 @@ impl BottleManager {
 
         let mut handle = self
             .connect
-            .connect()
+            .connect_for(protocol)
             .await
             .map_err(|error| format!("аплаенс недоступен: {error}"))?;
         let vm_ip = handle.vm_ip;
@@ -1094,37 +1213,35 @@ impl BottleManager {
 
         // Ready: relay агента уже слушает vm_ip:port — перестроить резерв
         // на serve_forward(127.0.0.1:port → vm_ip:port). Задачи получают
-        // клоны слушателей; оригиналы остаются в рантайме бутылки.
+        // исходные слушатели; их дубликаты остаются в рантайме бутылки.
         // Если задачи не поднялись, бутылка уже создана в аплаенсе —
         // опустить её (`Down` за наш `Up`) и вернуть ошибку.
         let mut tasks = JoinSet::new();
-        let spawned = spawn_forwards(
+        let listeners = match spawn_forwards(
             &mut tasks,
-            &selection,
+            selection,
             vm_ip,
             &profile.id,
             Arc::clone(&self.relay_serve),
             self.relay_tx.clone(),
-        );
-        if let Err(reason) = spawned {
-            tasks.abort_all();
-            while tasks.join_next().await.is_some() {}
-            drop(selection);
-            if let Err(error) = handle
-                .send(AgentRequest::Down {
-                    id: profile.id.clone(),
-                    instance,
-                })
-                .await
-            {
-                tracing::warn!(id = %profile.id, %error, "Down после неудачного старта не дошёл");
+        ) {
+            Ok(listeners) => listeners,
+            Err(reason) => {
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
+                if let Err(error) = handle
+                    .send(AgentRequest::Down {
+                        id: profile.id.clone(),
+                        instance,
+                    })
+                    .await
+                {
+                    tracing::warn!(id = %profile.id, %error, "Down после неудачного старта не дошёл");
+                }
+                return Err(reason);
             }
-            return Err(reason);
-        }
-        Ok(Provisioned {
-            listeners: selection,
-            tasks,
-        })
+        };
+        Ok(Provisioned { listeners, tasks })
     }
 
     /// Отправляет агенту `Down` с instance-поколением бутылки.
@@ -1134,7 +1251,17 @@ impl BottleManager {
     /// выиграл рестарт; своя уже заменена) считаются успехом: в обоих
     /// случаях опускать нечего, защита живой бутылки сработала.
     async fn send_down(&self, id: &str, instance: u64) -> Result<(), DaemonError> {
-        let mut handle = self.connect.connect().await?;
+        let protocol = self
+            .registry
+            .read()
+            .expect("реестр профилей")
+            .get(id)
+            .and_then(|full| match full.profile.vpn {
+                VpnConfig::Env { protocol, .. } => Some(protocol),
+                VpnConfig::Host { .. } => None,
+            })
+            .unwrap_or(TunnelProtocol::WireGuard);
+        let mut handle = self.connect.connect_for(protocol).await?;
         self.remember_appliance_version(&handle.appliance_version)
             .await;
         let request = AgentRequest::Down {
@@ -1160,6 +1287,23 @@ impl BottleManager {
             ))),
             Err(error) => Err(error),
         }
+    }
+}
+
+/// Снимок одной env-бутылки со всеми живыми портами.
+fn runtime_snapshot(id: &str, runtime: &Runtime) -> RuntimeState {
+    let (socks5, forwards) = match &runtime.listeners {
+        Some(listeners) => (
+            listeners.socks5.local_addr().ok().map(|addr| addr.port()),
+            listeners.forward_specs(),
+        ),
+        None => (None, Vec::new()),
+    };
+    RuntimeState {
+        id: id.to_string(),
+        state: runtime.state.clone(),
+        socks5,
+        forwards,
     }
 }
 
@@ -1337,61 +1481,71 @@ fn up_args(
 /// `reporter` — health-цикл пометит бутылку `Degraded` (T11, п.3).
 fn spawn_forwards(
     tasks: &mut JoinSet<()>,
-    selection: &HostListeners,
+    selection: HostListeners,
     vm_ip: Ipv4Addr,
     id: &str,
     serve: RelayServe,
     reporter: mpsc::UnboundedSender<RelayDeath>,
-) -> Result<(), String> {
-    spawn_forward(
+) -> Result<HostListeners, String> {
+    let socks5_port = selection.socks5_port()?;
+    let HostListeners { socks5, forwards } = selection;
+    let socks5 = spawn_forward(
         tasks,
-        &selection.socks5,
+        socks5,
         vm_ip,
-        selection.socks5_port()?,
+        socks5_port,
         id,
         Arc::clone(&serve),
         reporter.clone(),
     )?;
-    for (spec, listener) in &selection.forwards {
-        spawn_forward(
+    let mut reserved_forwards = Vec::with_capacity(forwards.len());
+    for (spec, listener) in forwards {
+        let port = spec.port;
+        let listener = spawn_forward(
             tasks,
             listener,
             vm_ip,
-            spec.port,
+            port,
             id,
             Arc::clone(&serve),
             reporter.clone(),
         )?;
+        reserved_forwards.push((spec, listener));
     }
-    Ok(())
+    Ok(HostListeners {
+        socks5,
+        forwards: reserved_forwards,
+    })
 }
 
 /// Ставит слушателя на проброс `127.0.0.1:port → vm_ip:port`
-/// (relay агента слушает тот же порт на VM). Ошибка сервера проброса
-/// (акцепт-цикл слушателя) уходит репортёру — задача умерла, но не по
-/// остановке (остановка гасит задачи abort'ом без доклада).
+/// (relay агента слушает тот же порт на VM). Возвращает непolling-дубликат
+/// для хранения порта в рантайме. Ошибка сервера проброса (акцепт-цикл
+/// слушателя) уходит репортёру — задача умерла, но не по остановке
+/// (остановка гасит задачи abort'ом без доклада).
 #[allow(clippy::too_many_arguments)]
 fn spawn_forward(
     tasks: &mut JoinSet<()>,
-    listener: &StdTcpListener,
+    listener: StdTcpListener,
     vm_ip: Ipv4Addr,
     port: u16,
     id: &str,
     serve: RelayServe,
     reporter: mpsc::UnboundedSender<RelayDeath>,
-) -> Result<(), String> {
-    // tokio TcpListener не Clone (AsFd у него только на unix): задача
-    // проброса работает на кроссплатформенном дубликате сокета —
-    // try_clone сохраняет неблокирующий режим, оригинал остаётся
-    // в рантайме бутылки; порт занят, пока жив хоть один из них.
-    let dup = listener
+) -> Result<StdTcpListener, String> {
+    // На Windows accept на дубликате, зарегистрированном в Tokio, может
+    // не получать уведомления: соединение висит в backlog без handshake.
+    // Поэтому в Tokio передаём исходный сокет, а try_clone оставляем только
+    // для local_addr и удержания резерва; порт занят, пока жив любой хендл.
+    let reserved = listener
         .try_clone()
-        .and_then(|dup| TcpListener::from_std(dup))
         .map_err(|e| format!("не удалось клонировать слушателя порта {port}: {e}"))?;
+    let listener = TcpListener::from_std(listener)
+        .map_err(|e| format!("не удалось зарегистрировать слушателя порта {port}: {e}"))?;
     let target = TargetAddr::Ip(SocketAddr::new(IpAddr::V4(vm_ip), port));
     let id = id.to_string();
     tasks.spawn(async move {
-        if let Err(error) = serve(dup, target).await {
+        if let Err(error) = serve(listener, target).await {
             tracing::warn!(port, %error, "сервер проброса остановлен");
             let _ = reporter.send(RelayDeath {
                 id,
@@ -1399,7 +1553,7 @@ fn spawn_forward(
             });
         }
     });
-    Ok(())
+    Ok(reserved)
 }
 
 /// Ошибка агента в виде причины неудачи старта.
@@ -3057,6 +3211,76 @@ mod tests {
             .is_empty());
     }
 
+    /// Новая подписка сразу получает уже существующий рантайм: GUI не
+    /// обязан быть подключённым в момент перехода бутылки в up.
+    #[tokio::test]
+    async fn subscribe_sends_existing_runtime_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = registry_with(&env_profile("office-a", "wg.conf"));
+        let fake = FakeAgent::spawn(UpBehavior::Ready).await;
+        let manager = Arc::new(BottleManager::new(
+            registry,
+            tmp.path().to_path_buf(),
+            Arc::new(fake),
+        ));
+        manager.runtime.lock().await.insert(
+            "office-a".to_string(),
+            Runtime {
+                state: BottleState::Up,
+                generation: 1,
+                health_degraded: false,
+                listeners: None,
+                tasks: JoinSet::new(),
+            },
+        );
+        let daemon = crate::test_daemon(tmp.path(), "tok", Some(manager));
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let (client, server) = tokio::io::duplex(8192);
+        let task = tokio::spawn(crate::session::handle_connection(
+            server,
+            daemon,
+            shutdown.clone(),
+        ));
+        let (read_half, mut write_half) = tokio::io::split(client);
+        let mut buf = BytesMut::new();
+        LengthJsonCodec::<serde_json::Value>::new()
+            .encode(
+                serde_json::to_value(GuiRequest::Subscribe {
+                    token: "tok".to_string(),
+                })
+                .unwrap(),
+                &mut buf,
+            )
+            .unwrap();
+        write_half.write_all(&buf).await.unwrap();
+        let mut reader = FramedRead::new(read_half, LengthJsonCodec::<serde_json::Value>::new());
+        let ack = tokio::time::timeout(Duration::from_secs(2), reader.next())
+            .await
+            .expect("ACK в пределах тайм-аута")
+            .expect("ACK кадр")
+            .expect("ACK разбирается");
+        assert_eq!(
+            serde_json::from_value::<GuiReply>(ack).unwrap(),
+            GuiReply::Ok
+        );
+        let snapshot = tokio::time::timeout(Duration::from_secs(2), reader.next())
+            .await
+            .expect("снимок в пределах тайм-аута")
+            .expect("кадр снимка")
+            .expect("снимок разбирается");
+        let event: bottle_core::ipc::DaemonEvent = serde_json::from_value(snapshot).unwrap();
+        assert!(
+            matches!(
+                event,
+                bottle_core::ipc::DaemonEvent::StateChanged { ref id, ref state, .. }
+                    if id == "office-a" && state == "up"
+            ),
+            "начальный снимок: {event:?}"
+        );
+        shutdown.cancel();
+        task.await.unwrap();
+    }
+
     /// Событийный журнал (спека §6): успешный start шлёт bottle.up
     /// подписчикам шины (id + реальный порт) и пишет строку в файл;
     /// провал старта — bottle.failed с причиной.
@@ -3075,6 +3299,24 @@ mod tests {
 
         manager.start("office-a").await.expect("бутылка поднята");
 
+        let pushed = rx.try_recv().expect("событие starting");
+        assert!(
+            matches!(
+                pushed,
+                bottle_core::ipc::DaemonEvent::StateChanged { ref id, ref state, .. }
+                    if id == "office-a" && state == "starting"
+            ),
+            "starting: {pushed:?}"
+        );
+        let pushed = rx.try_recv().expect("событие up");
+        assert!(
+            matches!(
+                pushed,
+                bottle_core::ipc::DaemonEvent::StateChanged { ref id, ref state, socks5: Some(_), .. }
+                    if id == "office-a" && state == "up"
+            ),
+            "up: {pushed:?}"
+        );
         let pushed = rx.try_recv().expect("событие bottle.up");
         let bottle_core::ipc::DaemonEvent::Log(event) = pushed else {
             panic!("ожидали Log, получили {pushed:?}");
@@ -3102,6 +3344,24 @@ mod tests {
         let reply = failing.start("office-b").await.expect("ответ, не сбой");
         assert!(matches!(reply, CliReply::Error { .. }), "start провалился");
 
+        let pushed = rx.try_recv().expect("событие starting при ошибке");
+        assert!(
+            matches!(
+                pushed,
+                bottle_core::ipc::DaemonEvent::StateChanged { ref id, ref state, .. }
+                    if id == "office-b" && state == "starting"
+            ),
+            "starting: {pushed:?}"
+        );
+        let pushed = rx.try_recv().expect("событие failed");
+        assert!(
+            matches!(
+                pushed,
+                bottle_core::ipc::DaemonEvent::StateChanged { ref id, ref state, detail: Some(_), .. }
+                    if id == "office-b" && state == "failed"
+            ),
+            "failed: {pushed:?}"
+        );
         let pushed = rx.try_recv().expect("событие bottle.failed");
         let bottle_core::ipc::DaemonEvent::Log(event) = pushed else {
             panic!("ожидали Log, получили {pushed:?}");
@@ -3291,7 +3551,10 @@ mod tests {
             .expect("подключение к восстановленному socks5");
         sock.write_all(b"\x05\x01\x00").await.expect("greeting");
         let mut method = [0u8; 2];
-        sock.read_exact(&mut method).await.expect("выбор метода");
+        tokio::time::timeout(Duration::from_secs(5), sock.read_exact(&mut method))
+            .await
+            .expect("SOCKS-handshake не должен зависать")
+            .expect("выбор метода");
         assert_eq!(&method, b"\x05\x00", "воскресший релей ответил no-auth");
 
         // Старые слушатели закрыты (если порт не переиспользован).
@@ -3431,6 +3694,115 @@ mod tests {
             fake.journal.probes() >= 1,
             "живая бутылка — агент опрашивается"
         );
+    }
+
+    #[derive(Default)]
+    struct ProbeConnector {
+        main_up: std::sync::atomic::AtomicBool,
+        ngate_up: std::sync::atomic::AtomicBool,
+        protocols: Mutex<Vec<TunnelProtocol>>,
+    }
+
+    #[async_trait]
+    impl AgentConnect for ProbeConnector {
+        async fn connect(&self) -> Result<ApplianceHandle, DaemonError> {
+            Err(DaemonError::Appliance(
+                "connect не используется в health-тесте".to_string(),
+            ))
+        }
+
+        async fn alive(&self) -> bool {
+            self.main_up.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        async fn alive_for(&self, protocol: TunnelProtocol) -> bool {
+            self.protocols.lock().unwrap().push(protocol);
+            let up = if protocol == TunnelProtocol::Ngate {
+                &self.ngate_up
+            } else {
+                &self.main_up
+            };
+            up.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn health_checks_each_active_appliance() {
+        let data = tempfile::tempdir().unwrap();
+        let registry = registry_with(&env_profile("office-a", "wg.conf"));
+        let mut ngate = env_profile("office-ngate", "console_client.ini");
+        ngate.vpn = VpnConfig::Env {
+            protocol: TunnelProtocol::Ngate,
+            config: "console_client.ini".to_string(),
+        };
+        registry
+            .write()
+            .unwrap()
+            .upsert(full_profile_of(&ngate, None));
+        let connector = Arc::new(ProbeConnector::default());
+        connector
+            .main_up
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        connector
+            .ngate_up
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let manager = BottleManager::new(registry, data.path().to_path_buf(), connector.clone());
+        for id in ["office-a", "office-ngate"] {
+            manager.runtime.lock().await.insert(
+                id.to_string(),
+                Runtime {
+                    state: BottleState::Up,
+                    generation: 1,
+                    health_degraded: false,
+                    listeners: None,
+                    tasks: JoinSet::new(),
+                },
+            );
+        }
+
+        assert!(manager.active_appliances_alive().await);
+        assert_eq!(
+            connector.protocols.lock().unwrap().as_slice(),
+            [TunnelProtocol::WireGuard, TunnelProtocol::Ngate]
+        );
+
+        connector
+            .ngate_up
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!manager.active_appliances_alive().await);
+        connector
+            .ngate_up
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        connector
+            .main_up
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!manager.active_appliances_alive().await);
+    }
+
+    struct UnusedWsl;
+
+    #[async_trait]
+    impl WslRunner for UnusedWsl {
+        async fn run(&self, _args: &[&str], _stdin: Option<Vec<u8>>) -> io::Result<String> {
+            panic!("при отсутствии NGate rootfs WSL не должен запускаться")
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_ngate_rootfs_has_actionable_error() {
+        let data = tempfile::tempdir().unwrap();
+        let connector = RealAgentConnect::new(
+            Arc::new(UnusedWsl),
+            data.path().to_path_buf(),
+            data.path().join("pogrebok-rootfs.tar.gz"),
+            Duration::ZERO,
+        );
+        let error = match connector.connect_for(TunnelProtocol::Ngate).await {
+            Ok(_) => panic!("NGate не должен запускаться без своего rootfs"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("pogrebok-ngate-rootfs.tar.gz"));
+        assert!(error.contains("build-ngate-rootfs.sh"));
     }
 
     #[tokio::test]

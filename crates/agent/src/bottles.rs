@@ -7,9 +7,10 @@
 //! WireGuard, OpenVPN — spawn `openvpn` внутри namespace). Конфиг туннеля
 //! и pid-файлы живут в tmpfs `/run/bottles/<id>/` и удаляются при down.
 //!
-//! [`boot_cleanup`] приводит систему в чистое состояние при старте агента
-//! с флагом `--boot`: осиротевшие процессы, остатки namespaces, каталоги
-//! конфигурации и masquerade-правило для подсети бутылок.
+//! В режиме `--boot` [`boot_cleanup`] откладывается до первого `Up`:
+//! осиротевшие процессы, остатки namespaces и каталоги конфигурации удаляются
+//! после инициализации сети WSL. Masquerade создаётся там же: на раннем boot
+//! старое ядро WSL может зависнуть в netlink/iptables.
 //!
 //! Контракт конкурентности: control-сервер принимает одно соединение
 //! и обрабатывает запросы последовательно (план §4.3), поэтому `up`/`down`
@@ -76,14 +77,29 @@ pub struct Bottles {
     inner: Mutex<HashMap<String, LiveBottle>>,
     /// Таблица занятости слотов подсетей.
     slots: Mutex<SlotTable>,
+    /// Нужна ли отложенная очистка прошлого запуска перед первым `Up`.
+    cleanup_on_first_up: bool,
+    /// Отложенная очистка выполняется один раз, без гонок параллельных `Up`.
+    cleanup_done: Mutex<bool>,
 }
 
 impl Bottles {
-    /// Создаёт пустой реестр.
+    /// Создаёт пустой реестр без boot-очистки (тесты и обычный `serve`).
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(HashMap::new()),
             slots: Mutex::new(SlotTable::default()),
+            cleanup_on_first_up: false,
+            cleanup_done: Mutex::new(false),
+        }
+    }
+
+    /// Реестр production-режима `--boot`: очистка откладывается до первого
+    /// `Up`, чтобы не выполнять netlink/iptables на раннем старте WSL.
+    pub fn with_boot_cleanup() -> Self {
+        Self {
+            cleanup_on_first_up: true,
+            ..Self::new()
         }
     }
 
@@ -205,6 +221,12 @@ impl Bottles {
     /// эта функция отвечает за teardown всего, что успела создать сама
     /// (после успешного `netns_up` — полный down-путь).
     async fn provision(&self, args: &UpArgs, slot: Slot) -> Result<(), AgentError> {
+        // Не на раннем boot: старое inbox-WSL ядро может надолго заблокировать
+        // netlink/iptables до инициализации сети. Первый Up происходит после
+        // handshake, когда eth0 уже готов; повторные вызовы NAT идемпотентны.
+        self.cleanup_before_first_up();
+        ensure_masquerade()?;
+
         // DNS до namespace и туннеля: bind-mount resolv.conf применяется
         // каждым `ip netns exec`, getent внутри ns должен видеть новый
         // сервер ещё на резолве endpoint.
@@ -225,6 +247,21 @@ impl Bottles {
                 Err(error)
             }
         }
+    }
+
+    /// Выполняет boot-очистку один раз перед первым сетевым `Up`.
+    /// Мьютекс удерживается синхронно: параллельный `Up` ждёт завершения,
+    /// а не запускает вторую очистку и не гонится с первой настройкой.
+    fn cleanup_before_first_up(&self) {
+        if !self.cleanup_on_first_up {
+            return;
+        }
+        let mut done = lock(&self.cleanup_done);
+        if *done {
+            return;
+        }
+        boot_cleanup();
+        *done = true;
     }
 
     /// Финальная вставка бутылки в реестр ПОД ЛОКОМ с перепроверкой
@@ -281,6 +318,13 @@ async fn launch_tunnel(handle: &mut NetnsHandle, args: &UpArgs) -> Result<(), Ag
             let config = prepare_openvpn_config(args, &run_dir)?;
             write_secret_file(&config_path, &config)?;
             openvpn_up(handle, &config_path).await?;
+        }
+        TunnelProtocol::OpenConnect
+        | TunnelProtocol::Openfortivpn
+        | TunnelProtocol::SnxRs
+        | TunnelProtocol::Ngate => {
+            let spec = crate::connectors::prepare(args, &run_dir)?;
+            crate::connectors::launch(handle, spec).await?;
         }
     }
 
@@ -437,19 +481,16 @@ fn teardown(mut handle: NetnsHandle) {
 ///    ([`should_kill_pid`]);
 /// 2. удаляет все namespaces `bottle-*` (с добиванием выживших процессов
 ///    — живой процесс удержал бы namespace после `ip netns del`);
-/// 3. удаляет `/etc/netns/bottle-*` и `/run/bottles/*`;
-/// 4. ставит masquerade для подсети бутылок (один раз на boot — SNAT
-///    пакетов туннелей при выходе из VM через eth0).
+/// 3. удаляет `/etc/netns/bottle-*` и `/run/bottles/*`.
 ///
-/// Идемпотентна: на пустом состоянии ничего не делает (кроме
-/// masquerade-проверки). Ошибки отдельных шагов логируются и не прерывают
-/// очистку.
+/// Masquerade здесь намеренно не создаётся: он отложен до первого `Up`,
+/// когда сеть WSL уже инициализирована. Идемпотентна: на пустом состоянии
+/// ничего не делает. Ошибки отдельных шагов логируются и не прерывают очистку.
 pub fn boot_cleanup() {
     kill_pidfile_orphans();
     delete_bottle_netns();
     remove_matching_dirs(Path::new("/etc/netns"), "bottle-");
     remove_matching_dirs(Path::new(RUN_BOTTLES_ROOT), "");
-    ensure_masquerade();
 }
 
 /// Убивает процессы из pid-файлов `/run/bottles/*/pid-{relay,tunnel}` —
@@ -498,6 +539,10 @@ fn should_kill_pid(cmdline: &str) -> bool {
     cmdline.contains("bottle-agent")
         || cmdline.contains("wireguard-go")
         || cmdline.contains("openvpn")
+        || cmdline.contains("openconnect")
+        || cmdline.contains("openfortivpn")
+        || cmdline.contains("snx-rs")
+        || cmdline.contains("ngateconsoleclient")
 }
 
 /// Читает `/proc/<pid>/cmdline` (argv через NUL; NUL допустим в UTF-8,
@@ -589,9 +634,12 @@ fn remove_matching_dirs(root: &Path, prefix: &str) {
     }
 }
 
-/// Ставит masquerade-правило подсети бутылок, если его ещё нет
-/// (эквивалент `iptables -C ... || iptables -A ...`).
-fn ensure_masquerade() {
+/// Включает forwarding и ставит masquerade-правило подсети бутылок,
+/// если его ещё нет (эквивалент `iptables -C ... || iptables -A ...`).
+/// Без `ip_forward` WSL принимает пакеты из namespace, но не отправляет
+/// их в eth0: VPN-сервер остаётся недоступен даже при настроенном NAT.
+fn ensure_masquerade() -> Result<(), AgentError> {
+    fs::write("/proc/sys/net/ipv4/ip_forward", "1\n")?;
     let check = [
         "-t",
         "nat",
@@ -605,7 +653,7 @@ fn ensure_masquerade() {
         "MASQUERADE",
     ];
     if run_cmd("iptables", &check).is_ok() {
-        return;
+        return Ok(());
     }
     let add = [
         "-t",
@@ -619,9 +667,8 @@ fn ensure_masquerade() {
         "-j",
         "MASQUERADE",
     ];
-    if let Err(error) = run_cmd("iptables", &add) {
-        tracing::warn!(%error, "не удалось установить masquerade для {BOTTLE_SUBNET}");
-    }
+    run_cmd("iptables", &add)?;
+    Ok(())
 }
 
 /// Маппинг ошибки агента в ответ `Error`: демон (задача 16) по
@@ -660,7 +707,7 @@ fn create_run_dir(dir: &Path) -> Result<(), AgentError> {
 }
 
 /// Пишет секретный файл (конфиг туннеля) с правами 0600.
-fn write_secret_file(path: &Path, content: &str) -> Result<(), AgentError> {
+pub(crate) fn write_secret_file(path: &Path, content: &str) -> Result<(), AgentError> {
     fs::write(path, content)?;
     set_mode(path, 0o600)
 }
@@ -1103,6 +1150,18 @@ mod tests {
             "tun",
         ]);
         assert!(should_kill_pid(&ovpn), "openvpn должен признаваться своим");
+        for process in [
+            "openconnect",
+            "openfortivpn",
+            "snx-rs",
+            "ngateconsoleclient",
+        ] {
+            let tunnel = cmdline(&[process, "--config", "/run/bottles/office-a/config"]);
+            assert!(
+                should_kill_pid(&tunnel),
+                "{process} должен признаваться своим"
+            );
+        }
     }
 
     #[test]

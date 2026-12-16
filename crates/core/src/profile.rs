@@ -22,6 +22,22 @@ pub enum BottleKind {
 pub enum TunnelProtocol {
     WireGuard,
     OpenVpn,
+    /// Cisco AnyConnect и другие протоколы, поддерживаемые OpenConnect.
+    OpenConnect,
+    /// Fortinet SSL VPN через открытый клиент openfortivpn.
+    Openfortivpn,
+    /// Check Point IPsec/SSL через snx-rs.
+    #[serde(rename = "snx-rs")]
+    SnxRs,
+    /// КриптоПро NGate через официальный консольный клиент.
+    Ngate,
+}
+
+impl TunnelProtocol {
+    /// Доступен ли протоколу общий диалог сохранения логина и пароля.
+    pub fn supports_credentials(self) -> bool {
+        self != Self::WireGuard
+    }
 }
 
 /// Конфигурация VPN: файл-копия конфига в хранилище (env) или фирменный
@@ -71,6 +87,8 @@ pub struct ExposeConfig {
     /// DNS внутри namespace (env) или документируется как неиспользуемый (host); опционально.
     pub dns: Option<IpAddr>,
     /// Команда, запускаемая после перехода в `up`; опционально.
+    /// Демон подставляет фактические порты в `{socks5}`, `{forward}` и
+    /// `{forward:host:port}` непосредственно перед запуском.
     pub launch: Option<String>,
 }
 

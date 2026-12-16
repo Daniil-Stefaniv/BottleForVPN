@@ -1,6 +1,6 @@
 // Тесты редактора бутылки (Task 16, бриф Step 1): валидация и
-// автогенерация id, переключатель env/host меняет поля, чекбокс кредов
-// только при OpenVPN (второй шаг), дубль id — ошибкой в поле, баннер
+// автогенерация id, переключатель env/host меняет поля, креды для всех
+// env-протоколов кроме WireGuard, дубль id — ошибкой в поле, баннер
 // «после перезапуска» и запрет удаления у поднятой бутылки, удаление
 // с подтверждением. Мост GuiApi и окружение окна — заглушки.
 
@@ -18,6 +18,7 @@ function makeGuiApi(overrides: Partial<GuiApi> = {}): GuiApi {
     daemonConnect: vi.fn(async () => {}),
     startBottle: vi.fn(async () => {}),
     stopBottle: vi.fn(async () => {}),
+    launchRdp: vi.fn(async () => {}),
     stopDaemon: vi.fn(async () => {}),
     daemonStats: vi.fn(async () => {
       throw new Error("не нужен в тестах редактора");
@@ -96,6 +97,7 @@ const EDITOR_DATA: BottleEditorDataWire = {
   },
   has_credentials: false,
   has_config: true,
+  config_text: "[Interface]\nAddress = 10.20.30.2/32\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nDNS = 10.20.30.1\n\n[Peer]\nPublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\nEndpoint = vpn.example.com:51820\nAllowedIPs = 10.20.30.0/24\nTable = 42\n",
 };
 
 afterEach(() => {
@@ -159,27 +161,85 @@ describe("форма создания", () => {
     expect(root.querySelector<HTMLElement>("#e-section-host")?.hidden).toBe(true);
   });
 
-  it("чекбокс кредов виден только при OpenVPN", async () => {
+  it("чекбокс кредов доступен всем env-протоколам кроме WireGuard", async () => {
     const { root } = await boot({ id: null, state: null });
     const row = root.querySelector<HTMLElement>("#e-creds-check-row");
-    expect(row?.hidden).toBe(true); // wireguard по умолчанию
     const protocol = root.querySelector<HTMLSelectElement>("#e-protocol");
+    expect(row?.hidden).toBe(true); // wireguard по умолчанию
+    for (const value of ["openvpn", "openconnect", "openfortivpn", "snx-rs", "ngate"]) {
+      if (protocol !== null) {
+        protocol.value = value;
+        protocol.dispatchEvent(new Event("change"));
+      }
+      expect(row?.hidden, value).toBe(false);
+    }
     if (protocol !== null) {
-      protocol.value = "openvpn";
+      protocol.value = "wireguard";
       protocol.dispatchEvent(new Event("change"));
     }
-    expect(row?.hidden).toBe(false);
+    expect(row?.hidden).toBe(true);
     root.querySelector<HTMLButtonElement>('[data-kind="host"]')?.click();
     expect(row?.hidden).toBe(true);
   });
 
-  it("без файла конфига — ошибка у поля, сохранения нет", async () => {
+  it.each(["wireguard", "openvpn", "openconnect", "openfortivpn", "snx-rs", "ngate"])(
+    "протокол %s сохраняется без подмены",
+    async (value) => {
+      const { root, api } = await boot({ id: null, state: null });
+      input(root, "#e-name", "Офис Б");
+      const protocol = root.querySelector<HTMLSelectElement>("#e-protocol");
+      if (protocol !== null) {
+        protocol.value = value;
+        protocol.dispatchEvent(new Event("change"));
+      }
+      input(root, "#e-config", "C:\\vpn\\office-b.conf");
+      submit(root);
+      await until(() => {
+        expect(api.saveBottle).toHaveBeenCalledTimes(1);
+      });
+      const args = (api.saveBottle as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as SaveBottleArgsWire;
+      expect(args.protocol).toBe(value);
+    },
+  );
+
+  it.each([
+    ["openconnect", "server = https://vpn.example.com"],
+    ["openfortivpn", "host = vpn.example.com\nport = 443"],
+  ])("форма %s создаёт конфиг без файла", async (value, expected) => {
+    const { root, api } = await boot({ id: null, state: null });
+    input(root, "#e-name", "Офис Б");
+    const protocol = root.querySelector<HTMLSelectElement>("#e-protocol");
+    if (protocol !== null) {
+      protocol.value = value;
+      protocol.dispatchEvent(new Event("change"));
+    }
+    input(root, "#e-cfg-gateway", "vpn.example.com");
+    submit(root);
+    await until(() => expect(api.saveBottle).toHaveBeenCalledTimes(1));
+    const args = (api.saveBottle as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as SaveBottleArgsWire;
+    expect(args.config_path).toBeUndefined();
+    expect(args.config_text).toContain(expected);
+  });
+
+  it("готовый файл имеет приоритет над заполненной формой", async () => {
+    const { root, api } = await boot({ id: null, state: null });
+    input(root, "#e-name", "Офис Б");
+    input(root, "#e-cfg-gateway", "vpn.example.com");
+    input(root, "#e-config", "C:\\vpn\\wg-office-b.conf");
+    submit(root);
+    await until(() => expect(api.saveBottle).toHaveBeenCalledTimes(1));
+    const args = (api.saveBottle as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as SaveBottleArgsWire;
+    expect(args.config_path).toBe("C:\\vpn\\wg-office-b.conf");
+    expect(args.config_text).toBeUndefined();
+  });
+
+  it("без файла и параметров формы — ошибка у шлюза, сохранения нет", async () => {
     const { root, api } = await boot({ id: null, state: null });
     input(root, "#e-name", "Офис Б");
     submit(root);
-    const error = root.querySelector<HTMLElement>('.field-error[data-for="e-config"]');
+    const error = root.querySelector<HTMLElement>('.field-error[data-for="e-cfg-gateway"]');
     expect(error?.hidden).toBe(false);
-    expect(error?.textContent).toContain("конфигурации");
+    expect(error?.textContent).toContain("обязательное");
     expect(api.saveBottle).not.toHaveBeenCalled();
   });
 
@@ -352,6 +412,7 @@ describe("форма редактирования", () => {
       },
       has_credentials: false,
       has_config: false,
+      config_text: null,
     };
     const { root } = await boot(
       { id: "legacy-ac", state: "stopped" },

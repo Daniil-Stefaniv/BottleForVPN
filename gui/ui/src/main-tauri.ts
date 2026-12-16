@@ -130,6 +130,7 @@ renderLock(lockRoot, {
       invoke<string | null>("unlock_vault", { password }),
     resetVault: () => invoke("reset_vault"),
     legacyImport: () => invoke<ImportOutcome>("legacy_import"),
+    legacyComplete: () => invoke("legacy_complete"),
   },
   onUnlocked: () => mountApp(),
 });

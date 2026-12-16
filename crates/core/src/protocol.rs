@@ -12,6 +12,10 @@
 //! Версия 3 добавила креды OpenVPN `auth-user-pass` в [`UpArgs`]
 //! (`username`/`password`): агент подставляет их в auth-файл рядом с
 //! конфигом туннеля.
+//!
+//! Версия 4 расширила [`TunnelProtocol`] процессными коннекторами
+//! OpenConnect, openfortivpn, snx-rs и КриптоПро NGate. Общие поля кредов
+//! используются ими без добавления протоколоспецифичных секретов в RPC.
 
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -20,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::profile::TunnelProtocol;
 
 /// Версия RPC-протокола; сверяется в `Hello`/`HelloAck`.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Запрос демона к агенту.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,12 +62,12 @@ pub struct UpArgs {
     /// номером — `Down` перезапущенного/проигравшего демона получает
     /// [`err::STALE_INSTANCE`] и не убивает живую бутылку.
     pub instance: u64,
-    /// Логин для OpenVPN `auth-user-pass` (протокол v3); `None` —
-    /// конфиг без авторизации или с собственным auth-файлом.
+    /// Логин для OpenVPN `auth-user-pass` и процессных коннекторов v4;
+    /// `None` — конфиг без отдельной пары логин/пароль.
     #[serde(default)]
     pub username: Option<String>,
-    /// Пароль к логину; агент пишет оба в auth-файл рядом с конфигом
-    /// (tmpfs `/run/bottles/<id>/`, права 0600).
+    /// Пароль к логину; агент передаёт его через stdin либо секретный
+    /// конфиг в tmpfs `/run/bottles/<id>/` с правами 0600.
     #[serde(default)]
     pub password: Option<String>,
 }
@@ -271,13 +275,31 @@ mod tests {
 
         let openvpn = UpArgs {
             protocol: TunnelProtocol::OpenVpn,
-            ..wireguard
+            ..wireguard.clone()
         };
         let json = serde_json::to_string(&openvpn).expect("serialize UpArgs");
         assert!(
             json.contains(r#""protocol":"openvpn""#),
             "unexpected JSON: {json}"
         );
+
+        for (protocol, wire_name) in [
+            (TunnelProtocol::OpenConnect, "openconnect"),
+            (TunnelProtocol::Openfortivpn, "openfortivpn"),
+            (TunnelProtocol::SnxRs, "snx-rs"),
+            (TunnelProtocol::Ngate, "ngate"),
+        ] {
+            let args = UpArgs {
+                protocol,
+                ..wireguard.clone()
+            };
+            let json = serde_json::to_string(&args).expect("serialize UpArgs");
+            assert!(
+                json.contains(&format!(r#""protocol":"{wire_name}""#)),
+                "unexpected JSON: {json}"
+            );
+            assert_eq!(round_trip(args).protocol, protocol);
+        }
     }
 
     #[test]
@@ -293,12 +315,12 @@ mod tests {
     }
 
     #[test]
-    fn protocol_version_is_three() {
+    fn protocol_version_is_four() {
         // Версия 2 добавила instance-поколения в Up/Down; версия 3 —
-        // креды auth-user-pass в UpArgs. Аплаенсы старших версий
-        // отвергаются handshake-ошибкой VERSION (без обратной
-        // совместимости: демон и агент ставятся одним пакетом).
-        assert_eq!(PROTOCOL_VERSION, 3);
+        // креды auth-user-pass в UpArgs; версия 4 — новые TunnelProtocol.
+        // Аплаенсы старших версий отвергаются handshake-ошибкой VERSION
+        // (без обратной совместимости: демон и агент ставятся одним пакетом).
+        assert_eq!(PROTOCOL_VERSION, 4);
     }
 
     /// Кадр `Up` старой формы (без полей кредов, протокол v2) читается:

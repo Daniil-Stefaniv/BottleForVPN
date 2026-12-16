@@ -27,6 +27,7 @@ export interface LockApi {
   unlockVault(password: string): Promise<string | null>;
   resetVault(): Promise<void>;
   legacyImport(): Promise<ImportOutcome>;
+  legacyComplete(): Promise<void>;
 }
 
 export interface LockOptions {
@@ -271,7 +272,7 @@ function renderMigration(
   report.hidden = true;
   const go = el("button", "go-btn", "Импортировать");
   go.type = "button";
-  const skip = el("button", "link", "Пропустить (файлы останутся на диске)");
+  const skip = el("button", "link", "Пропустить (больше не предлагать)");
   skip.type = "button";
   card.append(report, go, skip);
 
@@ -295,7 +296,19 @@ function renderMigration(
       });
   });
   skip.addEventListener("click", () => {
-    root.hidden = true;
-    opts.onUnlocked();
+    go.setAttribute("disabled", "true");
+    skip.setAttribute("disabled", "true");
+    void opts.api
+      .legacyComplete()
+      .then(() => {
+        root.hidden = true;
+        opts.onUnlocked();
+      })
+      .catch((e) => {
+        report.textContent = String(e);
+        report.hidden = false;
+        go.removeAttribute("disabled");
+        skip.removeAttribute("disabled");
+      });
   });
 }

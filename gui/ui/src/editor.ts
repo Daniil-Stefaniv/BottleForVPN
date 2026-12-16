@@ -3,15 +3,27 @@
 // главное заблокировано), в демо — overlay поверх главного; разница —
 // только в EditorHost. Переключатель env/host меняет набор полей; id
 // генерируется из имени (редактируемо); чекбокс «сохранить логин и
-// пароль» — только для OpenVPN и ведёт на второй шаг окна. Ошибки БД
+// пароль» доступен всем env-протоколам кроме WireGuard. Ошибки БД
 // (дубль id и пр.) маппятся на поля формы (Review Focus #5).
 
 import { gui } from "./backend";
+import {
+  isTunnelProtocol,
+  protocolConfigHint,
+  protocolSupportsCredentials,
+} from "./protocols";
 import type {
   BottleEditorDataWire,
   EditorContextWire,
   SaveBottleArgsWire,
 } from "./ipc";
+import {
+  defaultVpnFormValues,
+  generateVpnConfig,
+  parseVpnConfig,
+  VpnConfigError,
+  type VpnFormValues,
+} from "./vpn-config";
 
 /** Окружение окна редактора: контекст, выбор файла, закрытие. */
 export interface EditorHost {
@@ -127,8 +139,10 @@ interface EditorRefs {
   sectionEnv: HTMLElement;
   sectionHost: HTMLElement;
   protocol: HTMLSelectElement;
+  builder: HTMLElement;
   config: HTMLInputElement;
   configHint: HTMLElement;
+  configProtocolHint: HTMLElement;
   credsRow: HTMLElement;
   saveCreds: HTMLInputElement;
   vpn: HTMLInputElement;
@@ -157,10 +171,28 @@ function field(
   inputId: string,
   extra: string = "",
   span2 = false,
+  protocols = "",
 ): string {
-  return `<div class="field${span2 ? " span-2" : ""}">
+  const visibility = protocols === "" ? "" : ` data-protocols="${protocols}"`;
+  return `<div class="field${span2 ? " span-2" : ""}"${visibility}>
     <label for="${inputId}">${label}</label>${extra}
   </div>`;
+}
+
+function configField(
+  label: string,
+  inputId: string,
+  input: string,
+  protocols: string,
+  span2 = false,
+): string {
+  return field(
+    label,
+    inputId,
+    `${input}<p class="field-error" data-for="${inputId}" hidden></p>`,
+    span2,
+    protocols,
+  );
 }
 
 /** Разметка редактора (одна на окно ОС и на overlay в демо). */
@@ -202,15 +234,42 @@ function buildDom(root: HTMLElement): EditorRefs {
             `<select id="e-protocol">
                <option value="wireguard">WireGuard</option>
                <option value="openvpn">OpenVPN</option>
+               <option value="openconnect">OpenConnect (Cisco AnyConnect)</option>
+               <option value="openfortivpn">openfortivpn (Fortinet SSL)</option>
+               <option value="snx-rs">snx-rs (Check Point)</option>
+               <option value="ngate">КриптоПро NGate</option>
              </select>`,
           )}
+          <div class="span-2" id="e-config-builder">
+            <p class="section-hint">Заполните параметры — конфиг будет создан автоматически.</p>
+            <div class="form-grid">
+              ${configField("Адрес VPN-шлюза", "e-cfg-gateway", `<input id="e-cfg-gateway" autocomplete="off" placeholder="vpn.example.com" />`, "wireguard openvpn openconnect openfortivpn snx-rs ngate")}
+              ${configField("Порт", "e-cfg-port", `<input id="e-cfg-port" type="number" min="1" max="65535" />`, "wireguard openvpn openfortivpn snx-rs")}
+              ${configField("Транспорт", "e-cfg-openvpn-proto", `<select id="e-cfg-openvpn-proto"><option value="udp">UDP</option><option value="tcp-client">TCP</option></select>`, "openvpn")}
+              ${configField("Тип туннеля", "e-cfg-snx-tunnel", `<select id="e-cfg-snx-tunnel"><option value="ipsec">IPsec</option><option value="ssl">SSL</option></select>`, "snx-rs")}
+              ${configField("Auth group (необязательно)", "e-cfg-auth-group", `<input id="e-cfg-auth-group" autocomplete="off" />`, "openconnect")}
+              ${configField("Login type", "e-cfg-login-type", `<input id="e-cfg-login-type" autocomplete="off" />`, "snx-rs")}
+              ${configField("Отпечаток сертификата (необязательно)", "e-cfg-trusted-cert", `<input id="e-cfg-trusted-cert" autocomplete="off" />`, "openconnect openfortivpn")}
+              ${configField("Address интерфейса", "e-cfg-wg-address", `<input id="e-cfg-wg-address" autocomplete="off" placeholder="10.0.0.2/32" />`, "wireguard")}
+              ${configField("PrivateKey", "e-cfg-wg-private-key", `<input id="e-cfg-wg-private-key" type="password" autocomplete="off" />`, "wireguard")}
+              ${configField("PublicKey пира", "e-cfg-wg-public-key", `<input id="e-cfg-wg-public-key" type="password" autocomplete="off" />`, "wireguard")}
+              ${configField("PresharedKey (необязательно)", "e-cfg-wg-preshared-key", `<input id="e-cfg-wg-preshared-key" type="password" autocomplete="off" />`, "wireguard")}
+              ${configField("AllowedIPs", "e-cfg-wg-allowed-ips", `<input id="e-cfg-wg-allowed-ips" autocomplete="off" />`, "wireguard")}
+              ${configField("PersistentKeepalive (необязательно)", "e-cfg-wg-keepalive", `<input id="e-cfg-wg-keepalive" type="number" min="0" max="65535" />`, "wireguard")}
+              ${configField("CN сертификата (необязательно)", "e-cfg-ngate-common-name", `<input id="e-cfg-ngate-common-name" autocomplete="off" />`, "ngate")}
+              ${configField("SHA-1 сертификата (необязательно)", "e-cfg-ngate-sha1", `<input id="e-cfg-ngate-sha1" autocomplete="off" />`, "ngate")}
+              ${configField("PIN контейнера (необязательно)", "e-cfg-ngate-pin", `<input id="e-cfg-ngate-pin" type="password" autocomplete="off" />`, "ngate")}
+              ${configField("Дополнительные директивы", "e-cfg-extra", `<textarea id="e-cfg-extra" rows="5"></textarea><p class="field-hint">Для OpenVPN вставьте сертификаты и ключи как inline-блоки &lt;ca&gt;, &lt;cert&gt;, &lt;key&gt; и т. п.</p>`, "wireguard openvpn openconnect openfortivpn snx-rs ngate", true)}
+            </div>
+          </div>
           ${field(
-            "Файл конфигурации",
+            "Готовый файл (вместо формы)",
             "e-config",
             `<div class="input-row">
                <input id="e-config" placeholder="C:\\vpn\\wg-office.conf" />
                <button type="button" id="e-config-pick">Выбрать…</button>
              </div>
+             <p class="field-hint" id="e-config-protocol-hint"></p>
              <p class="field-hint" id="e-config-hint" hidden>
                Конфиг уже в хранилище — выберите файл, только чтобы заменить.
              </p>
@@ -262,8 +321,8 @@ function buildDom(root: HTMLElement): EditorRefs {
           ${field(
             "Команда после подъёма",
             "e-launch",
-            `<input id="e-launch" placeholder="mstsc /v:127.0.0.1:13389" />
-             <p class="field-hint">Запустится на хосте, когда туннель поднимется.</p>`,
+            `<input id="e-launch" placeholder="mstsc /v:127.0.0.1:{forward}" />
+             <p class="field-hint">Запустится на хосте, когда туннель поднимется. Подстановки: {forward}, {forward:host:port}, {socks5}.</p>`,
             true,
           )}
         </div>
@@ -313,8 +372,10 @@ function buildDom(root: HTMLElement): EditorRefs {
     sectionEnv: q("#e-section-env"),
     sectionHost: q("#e-section-host"),
     protocol: q<HTMLSelectElement>("#e-protocol"),
+    builder: q("#e-config-builder"),
     config: q<HTMLInputElement>("#e-config"),
     configHint: q("#e-config-hint"),
+    configProtocolHint: q("#e-config-protocol-hint"),
     credsRow: q("#e-creds-check-row"),
     saveCreds: q<HTMLInputElement>("#e-save-creds"),
     vpn: q<HTMLInputElement>("#e-vpn"),
@@ -351,7 +412,50 @@ export async function mountEditor(root: HTMLElement): Promise<void> {
 
   let kind: "env" | "host" = "env";
   let idTouched = isEdit; // в edit id readonly — автогенерации нет
-  let hasStoredConfig = false;
+
+  const configInput = (name: keyof VpnFormValues): HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement => {
+    const id = name === "openVpnProto"
+      ? "e-cfg-openvpn-proto"
+      : `e-cfg-${name.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`;
+    const element = refs.builder.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(`#${id}`);
+    if (element === null) {
+      throw new Error(`разметка конструктора: нет ${id}`);
+    }
+    return element;
+  };
+
+  const readVpnValues = (): VpnFormValues => ({
+    gateway: configInput("gateway").value,
+    port: configInput("port").value,
+    openVpnProto: configInput("openVpnProto").value,
+    snxTunnel: configInput("snxTunnel").value,
+    authGroup: configInput("authGroup").value,
+    loginType: configInput("loginType").value,
+    trustedCert: configInput("trustedCert").value,
+    wgAddress: configInput("wgAddress").value,
+    wgPrivateKey: configInput("wgPrivateKey").value,
+    wgPublicKey: configInput("wgPublicKey").value,
+    wgPresharedKey: configInput("wgPresharedKey").value,
+    wgAllowedIps: configInput("wgAllowedIps").value,
+    wgKeepalive: configInput("wgKeepalive").value,
+    ngateCommonName: configInput("ngateCommonName").value,
+    ngateSha1: configInput("ngateSha1").value,
+    ngatePin: configInput("ngatePin").value,
+    extra: configInput("extra").value,
+    wgPeerExtra: refs.builder.dataset.wgPeerExtra ?? "",
+    openVpnAuth: refs.builder.dataset.openVpnAuth === "true",
+  });
+
+  const fillVpnValues = (values: VpnFormValues): void => {
+    for (const [name, value] of Object.entries(values)) {
+      if (name === "wgPeerExtra" || name === "openVpnAuth") {
+        continue;
+      }
+      configInput(name as keyof VpnFormValues).value = String(value);
+    }
+    refs.builder.dataset.wgPeerExtra = values.wgPeerExtra;
+    refs.builder.dataset.openVpnAuth = String(values.openVpnAuth);
+  };
 
   const syncKind = (): void => {
     refs.segEnv.classList.toggle("on", kind === "env");
@@ -362,7 +466,10 @@ export async function mountEditor(root: HTMLElement): Promise<void> {
   };
   const syncCredsRow = (): void => {
     refs.credsRow.hidden =
-      kind !== "env" || refs.protocol.value !== "openvpn";
+      kind !== "env" || !protocolSupportsCredentials(refs.protocol.value);
+    if (isTunnelProtocol(refs.protocol.value)) {
+      refs.configProtocolHint.textContent = protocolConfigHint(refs.protocol.value);
+    }
   };
 
   refs.segEnv.addEventListener("click", () => {
@@ -373,7 +480,31 @@ export async function mountEditor(root: HTMLElement): Promise<void> {
     kind = "host";
     syncKind();
   });
-  refs.protocol.addEventListener("change", syncCredsRow);
+  const syncProtocol = (): void => {
+    const protocol = refs.protocol.value;
+    for (const element of refs.builder.querySelectorAll<HTMLElement>("[data-protocols]")) {
+      element.hidden = !(element.dataset.protocols ?? "").split(" ").includes(protocol);
+    }
+    const gatewayLabel = refs.builder.querySelector<HTMLLabelElement>('label[for="e-cfg-gateway"]');
+    if (gatewayLabel !== null) {
+      gatewayLabel.textContent = protocol === "openconnect" || protocol === "ngate"
+        ? "URL VPN-шлюза"
+        : "Адрес VPN-шлюза";
+    }
+    const trustedLabel = refs.builder.querySelector<HTMLLabelElement>('label[for="e-cfg-trusted-cert"]');
+    if (trustedLabel !== null) {
+      trustedLabel.textContent = protocol === "openfortivpn"
+        ? "trusted-cert SHA-256 (необязательно)"
+        : "servercert (необязательно)";
+    }
+    syncCredsRow();
+  };
+  refs.protocol.addEventListener("change", () => {
+    if (isTunnelProtocol(refs.protocol.value)) {
+      fillVpnValues(defaultVpnFormValues(refs.protocol.value));
+    }
+    syncProtocol();
+  });
   refs.name.addEventListener("input", () => {
     if (!idTouched) {
       refs.id.value = suggestId(refs.name.value);
@@ -430,14 +561,22 @@ export async function mountEditor(root: HTMLElement): Promise<void> {
       forwards: refs.forwards.value.split(/[\s,]+/).filter((v) => v !== ""),
       save_credentials:
         kind === "env" &&
-        refs.protocol.value === "openvpn" &&
+        protocolSupportsCredentials(refs.protocol.value) &&
         refs.saveCreds.checked,
     };
     if (kind === "env") {
-      args.protocol = refs.protocol.value === "openvpn" ? "openvpn" : "wireguard";
+      args.protocol = isTunnelProtocol(refs.protocol.value)
+        ? refs.protocol.value
+        : "wireguard";
       const config = refs.config.value.trim();
       if (config !== "") {
         args.config_path = config;
+      } else {
+        args.config_text = generateVpnConfig(
+          args.protocol,
+          readVpnValues(),
+          args.save_credentials === true,
+        );
       }
     } else {
       args.client = refs.vpn.value.trim();
@@ -482,10 +621,30 @@ export async function mountEditor(root: HTMLElement): Promise<void> {
     }
   };
 
+  const showVpnConfigError = (error: unknown, onCredsStep: boolean): boolean => {
+    if (!(error instanceof VpnConfigError)) {
+      return false;
+    }
+    showFieldError(`e-cfg-${error.field.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`, error.message);
+    if (onCredsStep) {
+      refs.stepCreds.hidden = true;
+      refs.form.hidden = false;
+    }
+    return true;
+  };
+
   refs.form.addEventListener("submit", (event) => {
     event.preventDefault();
     clearErrors();
-    const args = readForm();
+    let args: SaveBottleArgsWire;
+    try {
+      args = readForm();
+    } catch (error) {
+      if (!showVpnConfigError(error, false)) {
+        throw error;
+      }
+      return;
+    }
     if (!isEdit) {
       const idError = validateBottleId(args.id);
       if (idError !== null) {
@@ -497,14 +656,6 @@ export async function mountEditor(root: HTMLElement): Promise<void> {
       showFieldError("e-id", "");
       refs.error.textContent = "Укажите имя бутылки.";
       refs.error.hidden = false;
-      return;
-    }
-    if (
-      kind === "env" &&
-      args.config_path === undefined &&
-      !hasStoredConfig
-    ) {
-      showFieldError("e-config", "Укажите файл конфигурации туннеля.");
       return;
     }
     if (args.save_credentials === true) {
@@ -531,7 +682,15 @@ export async function mountEditor(root: HTMLElement): Promise<void> {
       refs.username.focus();
       return;
     }
-    const args = readForm();
+    let args: SaveBottleArgsWire;
+    try {
+      args = readForm();
+    } catch (error) {
+      if (!showVpnConfigError(error, true)) {
+        throw error;
+      }
+      return;
+    }
     args.username = username;
     args.password = refs.password.value;
     void doSave(args, true);
@@ -578,10 +737,12 @@ export async function mountEditor(root: HTMLElement): Promise<void> {
       kind = nextKind;
       syncKind();
     });
-    hasStoredConfig = data.has_config;
     refs.configHint.hidden = !data.has_config;
     if (data.has_config && "protocol" in data.profile.vpn) {
       refs.config.placeholder = data.profile.vpn.config;
+      if (data.config_text !== null) {
+        fillVpnValues(parseVpnConfig(data.profile.vpn.protocol, data.config_text));
+      }
     }
     refs.id.readOnly = true;
     refs.title.textContent = `Изменить «${data.profile.name}»`;
@@ -593,7 +754,11 @@ export async function mountEditor(root: HTMLElement): Promise<void> {
       refs.deleteBtn.title = "Сначала остановите бутылку";
     }
   }
+  if (!isEdit && isTunnelProtocol(refs.protocol.value)) {
+    fillVpnValues(defaultVpnFormValues(refs.protocol.value));
+  }
   syncKind();
+  syncProtocol();
 }
 
 /** Заполняет форму профилем из БД (edit). */

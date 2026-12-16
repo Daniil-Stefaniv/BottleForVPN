@@ -208,7 +208,8 @@ fn unlock_vault(
 #[tauri::command]
 fn reset_vault(vault: tauri::State<'_, VaultState>) -> Result<(), String> {
     *vault.vault.lock().expect("vault не отравлен") = None; // закрыть БД до удаления
-    db::migrate::reset_vault(&vault_path()?)
+    db::migrate::reset_vault(&vault_path()?)?;
+    db::migrate::clear_legacy_done()
 }
 
 /// Отчёт об импорте профилей 0.2.x (кнопка «Импортировать»).
@@ -230,6 +231,12 @@ fn legacy_import(vault: tauri::State<'_, VaultState>) -> Result<ImportOutcome, S
         imported: report.imported,
         skipped: report.skipped,
     })
+}
+
+/// Запоминает завершение или пропуск миграции, не удаляя старые файлы.
+#[tauri::command]
+fn legacy_complete() -> Result<(), String> {
+    db::migrate::mark_legacy_done()
 }
 
 // ---------------------------------------------------------------------------
@@ -293,7 +300,7 @@ async fn daemon_connect(
         guard.as_ref().expect("проверено выше").all_full()?
     };
     let count = profiles.len();
-    let token = daemon.token().to_string();
+    let token = daemon.token();
     let client = daemon_client::DaemonClient::new()
         .ok_or_else(|| "каталог данных недоступен".to_string())?;
     client.connect(&token).await?;
@@ -321,7 +328,7 @@ async fn start_bottle(
     ctx.insert("id".to_string(), id.into());
     let _ = log.emit("bottle.start.requested", ctx);
     match control_request(
-        daemon.token(),
+        &daemon.token(),
         bottle_core::ipc::GuiRequest::StartBottle { id: id.to_string() },
     )
     .await?
@@ -343,7 +350,7 @@ async fn stop_bottle(
     ctx.insert("id".to_string(), id.into());
     let _ = log.emit("bottle.stop.requested", ctx);
     match control_request(
-        daemon.token(),
+        &daemon.token(),
         bottle_core::ipc::GuiRequest::StopBottle { id: id.to_string() },
     )
     .await?
@@ -352,6 +359,28 @@ async fn stop_bottle(
         bottle_core::ipc::GuiReply::Error { message } => Err(message),
         other => Err(format!("неожиданный ответ демона: {other:?}")),
     }
+}
+
+fn rdp_address(port: u16) -> Result<String, String> {
+    if port == 0 {
+        return Err("некорректный порт RDP-проброса: 0".to_string());
+    }
+    Ok(format!("127.0.0.1:{port}"))
+}
+
+/// Открывает штатный MSTSC на актуальном пробросе, выбранном в живой строке GUI.
+#[tauri::command]
+fn launch_rdp(log: tauri::State<'_, gui_log::GuiLog>, id: &str, port: u16) -> Result<(), String> {
+    let address = rdp_address(port)?;
+    std::process::Command::new("mstsc.exe")
+        .arg(format!("/v:{address}"))
+        .spawn()
+        .map_err(|e| format!("не удалось запустить RDP-клиент Windows: {e}"))?;
+    let mut ctx = serde_json::Map::new();
+    ctx.insert("id".to_string(), id.into());
+    ctx.insert("port".to_string(), port.into());
+    let _ = log.emit("rdp.launched", ctx);
+    Ok(())
 }
 
 /// «Остановить демона» (командная панель): Shutdown — стоп всех
@@ -364,7 +393,7 @@ async fn stop_daemon(
     let _ = log.emit("daemon.shutdown", Default::default());
     // Демон гаснет после ответа — обрыв соединения вместо Ok не считаем
     // ошибкой: команда принята.
-    match control_request(daemon.token(), bottle_core::ipc::GuiRequest::Shutdown).await {
+    match control_request(&daemon.token(), bottle_core::ipc::GuiRequest::Shutdown).await {
         Ok(bottle_core::ipc::GuiReply::Error { message }) => Err(message),
         Ok(_) | Err(_) => Ok(()),
     }
@@ -376,7 +405,7 @@ async fn stop_daemon(
 async fn daemon_stats(
     daemon: tauri::State<'_, DaemonHandle>,
 ) -> Result<bottle_core::ipc::DaemonStats, String> {
-    match control_request(daemon.token(), bottle_core::ipc::GuiRequest::Stats).await? {
+    match control_request(&daemon.token(), bottle_core::ipc::GuiRequest::Stats).await? {
         bottle_core::ipc::GuiReply::Stats(stats) => Ok(*stats),
         bottle_core::ipc::GuiReply::Error { message } => Err(message),
         other => Err(format!("неожиданный ответ демона: {other:?}")),
@@ -412,7 +441,7 @@ async fn update_credentials(
     };
     if let Some(full) = full {
         let _ = control_request(
-            daemon.token(),
+            &daemon.token(),
             bottle_core::ipc::GuiRequest::UpsertProfile {
                 profile: Box::new(full),
             },
@@ -450,6 +479,8 @@ struct BottleEditorData {
     has_credentials: bool,
     /// Текст конфига уже в БД: edit без выбора нового файла сохранит его.
     has_config: bool,
+    /// Сам текст для универсального конструктора конфигурации.
+    config_text: Option<String>,
 }
 
 /// Аргументы `save_bottle` из формы редактора (JS шлёт camelCase,
@@ -465,9 +496,10 @@ struct SaveBottleArgs {
     is_edit: bool,
     // env:
     protocol: Option<bottle_core::profile::TunnelProtocol>,
-    /// Файл конфига, выбранный пользователем; `None` при edit —
-    /// оставить сохранённый в БД.
+    /// Файл конфига, выбранный пользователем; имеет приоритет над формой.
     config_path: Option<String>,
+    /// Текст из универсального конструктора; `None` при edit — прежний из БД.
+    config_text: Option<String>,
     // host:
     client: Option<String>,
     args: Option<String>,
@@ -479,7 +511,7 @@ struct SaveBottleArgs {
     forwards: Vec<String>,
     dns: Option<String>,
     launch: Option<String>,
-    // Второй шаг OpenVPN («сохранить логин и пароль»):
+    // Второй шаг конфиг-VPN («сохранить логин и пароль»):
     save_credentials: bool,
     username: Option<String>,
     password: Option<String>,
@@ -524,8 +556,8 @@ fn build_full_profile(
                 VpnConfig::Env { config, .. } => Some((config.clone(), full.config_text.clone())),
                 VpnConfig::Host { .. } => None,
             });
-            let (config_name, text) = match &args.config_path {
-                Some(path) if !path.trim().is_empty() => {
+            let (config_name, text) = match (&args.config_path, &args.config_text) {
+                (Some(path), _) if !path.trim().is_empty() => {
                     let text =
                         read_config.take().expect("read_config вызывается раз")(path)?;
                     // Имя файла — по обоим разделителям: приложение живёт
@@ -537,6 +569,18 @@ fn build_full_profile(
                         .unwrap_or(path)
                         .to_string();
                     (file_name, Some(text))
+                }
+                (_, Some(text)) if !text.trim().is_empty() => {
+                    use bottle_core::profile::TunnelProtocol;
+                    let name = match protocol {
+                        TunnelProtocol::WireGuard => "wireguard.conf",
+                        TunnelProtocol::OpenVpn => "openvpn.ovpn",
+                        TunnelProtocol::OpenConnect => "openconnect.conf",
+                        TunnelProtocol::Openfortivpn => "openfortivpn.conf",
+                        TunnelProtocol::SnxRs => "snx-rs.conf",
+                        TunnelProtocol::Ngate => "console_client.ini",
+                    };
+                    (name.to_string(), Some(text.clone()))
                 }
                 _ => previous.unwrap_or_default(),
             };
@@ -646,6 +690,7 @@ fn get_bottle(
     Ok(full.map(|full| BottleEditorData {
         has_credentials: full.credentials.is_some(),
         has_config: full.config_text.is_some(),
+        config_text: full.config_text,
         profile: full.profile,
     }))
 }
@@ -692,7 +737,7 @@ async fn save_bottle(
         ctx,
     );
     let _ = control_request(
-        daemon.token(),
+        &daemon.token(),
         bottle_core::ipc::GuiRequest::UpsertProfile {
             profile: Box::new(full.clone()),
         },
@@ -727,7 +772,7 @@ async fn delete_bottle(
     ctx.insert("id".to_string(), id.into());
     let _ = log.emit("bottle.deleted", ctx);
     let _ = control_request(
-        daemon.token(),
+        &daemon.token(),
         bottle_core::ipc::GuiRequest::RemoveProfile { id: id.to_string() },
     )
     .await;
@@ -813,7 +858,7 @@ async fn confirm_quit(
     state: tauri::State<'_, DaemonHandle>,
 ) -> Result<(), String> {
     const QUIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-    let token = state.token().to_string();
+    let token = state.token();
     let _ = tokio::time::timeout(QUIT_TIMEOUT, async {
         if let Some(client) = daemon_client::DaemonClient::new() {
             if client.connect(&token).await.is_ok() {
@@ -947,10 +992,12 @@ fn main() {
             unlock_vault,
             reset_vault,
             legacy_import,
+            legacy_complete,
             list_bottles,
             daemon_connect,
             start_bottle,
             stop_bottle,
+            launch_rdp,
             stop_daemon,
             daemon_stats,
             update_credentials,
@@ -1041,6 +1088,12 @@ mod tests {
         assert!(text.contains("будут остановлены"), "{text}");
     }
 
+    #[test]
+    fn rdp_address_uses_actual_loopback_port() {
+        assert_eq!(rdp_address(59132).unwrap(), "127.0.0.1:59132");
+        assert!(rdp_address(0).is_err());
+    }
+
     // --- build_full_profile (Task 16, бриф Step 1) --------------------------
 
     use bottle_core::profile::{BottleKind, TunnelProtocol, VpnConfig};
@@ -1053,6 +1106,7 @@ mod tests {
             is_edit: false,
             protocol: Some(TunnelProtocol::WireGuard),
             config_path: Some(r"C:\vpn\wg-office.conf".to_string()),
+            config_text: None,
             client: None,
             args: None,
             endpoints: None,
@@ -1092,6 +1146,38 @@ mod tests {
         assert_eq!(full.profile.expose.forwards[0].listen, 0);
         assert_eq!(full.profile.expose.dns, Some("10.20.30.1".parse().unwrap()));
         assert!(full.credentials.is_none());
+    }
+
+    #[test]
+    fn build_env_create_uses_generated_config_without_reading_file() {
+        let mut args = args_env();
+        args.config_path = None;
+        args.config_text = Some("server = https://vpn.example.com\n".to_string());
+        args.protocol = Some(TunnelProtocol::OpenConnect);
+        let full = build_full_profile(&args, None, |_| {
+            panic!("текст формы не должен читаться из файла")
+        })
+        .unwrap();
+        assert_eq!(full.config_text, args.config_text);
+        assert_eq!(
+            full.profile.vpn,
+            VpnConfig::Env {
+                protocol: TunnelProtocol::OpenConnect,
+                config: "openconnect.conf".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn build_env_config_file_takes_priority_over_generated_text() {
+        let mut args = args_env();
+        args.config_text = Some("TEXT FROM FORM".to_string());
+        let full = build_full_profile(&args, None, |path| {
+            assert_eq!(path, r"C:\vpn\wg-office.conf");
+            Ok("TEXT FROM FILE".to_string())
+        })
+        .unwrap();
+        assert_eq!(full.config_text.as_deref(), Some("TEXT FROM FILE"));
     }
 
     /// env-create без файла конфига — понятная ошибка.

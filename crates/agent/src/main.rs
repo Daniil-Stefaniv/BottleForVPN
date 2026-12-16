@@ -1,8 +1,8 @@
 //! `bottle-agent` — root-исполнитель внутри WSL-аплаенса.
 //!
 //! Подкоманда `serve` поднимает control-сервер (TCP `0.0.0.0:7777`),
-//! через которого демон управляет бутылками. Флаг `--boot` перед службой
-//! чистит осиротевшие ресурсы прошлых запусков. Подкоманда `relay`
+//! через которого демон управляет бутылками. Флаг `--boot` включает очистку
+//! осиротевших ресурсов прошлых запусков перед первым `Up`. Подкоманда `relay`
 //! запускает SOCKS5- и forward-серверы внутри network namespace бутылки —
 //! её вызывает сам агент при `netns_up` (через `ip netns exec`).
 
@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 
-use agent::bottles::{boot_cleanup, Bottles};
+use agent::bottles::Bottles;
 use agent::control::{detect_vm_ip, serve, AgentState, ControlConfig};
 use agent::relay_run::{parse_forward_spec, run_relay};
 use agent::token::load_or_create_token;
@@ -34,8 +34,8 @@ enum Command {
         /// по маршруту по умолчанию. Переопределяется в тестах.
         #[arg(long, value_name = "IP")]
         vm_ip: Option<Ipv4Addr>,
-        /// Перед службой разобрать осиротевшие бутылки прошлых запусков
-        /// (процессы, namespaces, tmpfs-каталоги) и поставить masquerade.
+        /// Перед первым Up разобрать осиротевшие бутылки прошлых запусков
+        /// (процессы, namespaces, tmpfs-каталоги).
         #[arg(long)]
         boot: bool,
     },
@@ -84,8 +84,8 @@ fn init_tracing() {
 
 /// Поднимает control-сервер: токен, IP аплаенса, цикл соединений.
 ///
-/// С `boot` сначала [`boot_cleanup`] — осиротевшие процессы и остатки
-/// namespaces прошлых запусков чинятся до приёма команд демона.
+/// С `boot` осиротевшие процессы и остатки namespaces прошлых запусков
+/// чинятся перед первым `Up`, после готовности сети WSL.
 async fn run_serve(vm_ip_override: Option<Ipv4Addr>, boot: bool) -> std::io::Result<()> {
     let config = ControlConfig::default();
 
@@ -106,11 +106,15 @@ async fn run_serve(vm_ip_override: Option<Ipv4Addr>, boot: bool) -> std::io::Res
     })?;
 
     if boot {
-        tracing::info!("--boot: очистка остатков прошлых запусков");
-        boot_cleanup();
+        tracing::info!("--boot: очистка остатков прошлых запусков отложена до первого Up");
     }
 
-    let state = Arc::new(AgentState::new(token, vm_ip, Arc::new(Bottles::new())));
+    let bottles = if boot {
+        Bottles::with_boot_cleanup()
+    } else {
+        Bottles::new()
+    };
+    let state = Arc::new(AgentState::new(token, vm_ip, Arc::new(bottles)));
     let shutdown = tokio_util::sync::CancellationToken::new();
     serve(state, shutdown).await
 }

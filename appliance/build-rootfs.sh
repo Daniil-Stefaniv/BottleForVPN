@@ -35,6 +35,11 @@ docker run --rm --platform "$PLATFORM" --entrypoint /bin/sh "$IMAGE" \
     -c '/bin/bottle-agent --help >/dev/null \
         && cat /etc/bottle-appliance-version \
         && test -f /etc/wsl.conf \
+        && env -i PATH=/bin:/usr/bin openvpn --version >/dev/null \
+        && env -i PATH=/bin:/usr/bin openconnect --version >/dev/null \
+        && env -i PATH=/bin:/usr/bin openfortivpn --version >/dev/null \
+        && env -i PATH=/bin:/usr/bin snx-rs --version >/dev/null \
+        && env -i PATH=/bin:/usr/bin iptables --version | grep -q legacy \
         && echo SMOKE-OK'
 
 # --- 4. Экспорт rootfs в tar.gz ----------------------------------------------

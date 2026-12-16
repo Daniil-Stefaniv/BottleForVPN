@@ -19,6 +19,7 @@ export function makeTauriGuiApi(): GuiApi {
     daemonConnect: () => invoke<void>("daemon_connect"),
     startBottle: (id) => invoke<void>("start_bottle", { id }),
     stopBottle: (id) => invoke<void>("stop_bottle", { id }),
+    launchRdp: (id, port) => invoke<void>("launch_rdp", { id, port }),
     stopDaemon: () => invoke<void>("stop_daemon"),
     daemonStats: () => invoke<DaemonStatsWire>("daemon_stats"),
     updateCredentials: (id, username, password) =>

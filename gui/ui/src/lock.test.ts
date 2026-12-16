@@ -12,6 +12,7 @@ function makeApi(overrides: Partial<LockApi> = {}): LockApi {
     unlockVault: vi.fn(async () => null),
     resetVault: vi.fn(async () => {}),
     legacyImport: vi.fn(async () => ({ imported: [], skipped: [] })),
+    legacyComplete: vi.fn(async () => {}),
     ...overrides,
   };
 }
@@ -190,6 +191,8 @@ describe("экран блокировки", () => {
         b.textContent?.includes("Продолжить"),
       ) ?? null,
     );
+    await flush();
+    expect(api.legacyComplete).toHaveBeenCalledTimes(1);
     expect(onUnlocked).toHaveBeenCalledTimes(1);
     expect(root.hidden).toBe(true);
   });
@@ -209,8 +212,34 @@ describe("экран блокировки", () => {
         b.textContent?.includes("Пропустить"),
       ) ?? null,
     );
+    await flush();
     expect(api.legacyImport).not.toHaveBeenCalled();
+    expect(api.legacyComplete).toHaveBeenCalledTimes(1);
     expect(onUnlocked).toHaveBeenCalledTimes(1);
+  });
+
+  it("не скрывает миграцию, если решение не удалось сохранить", async () => {
+    const api = makeApi({
+      legacyComplete: vi.fn(async () => Promise.reject("диск недоступен")),
+    });
+    const { root, onUnlocked } = mount(
+      { status: "locked", legacy_profiles: 1 },
+      api,
+    );
+    root.querySelector<HTMLInputElement>("input.inp")!.value = "пароль";
+    click(root.querySelector("button.go-btn"));
+    await flush();
+
+    click(
+      Array.from(root.querySelectorAll("button.link")).find((b) =>
+        b.textContent?.includes("Пропустить"),
+      ) ?? null,
+    );
+    await flush();
+
+    expect(onUnlocked).not.toHaveBeenCalled();
+    expect(root.hidden).toBe(false);
+    expect(root.textContent).toContain("диск недоступен");
   });
 });
 

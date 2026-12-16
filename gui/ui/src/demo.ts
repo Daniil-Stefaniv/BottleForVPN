@@ -111,11 +111,12 @@ const DEMO_EDITOR = new Map<string, BottleEditorDataWire>([
           socks5: 55123,
           forwards: [{ listen: 13389, target: "10.20.30.15:3389" }],
           dns: "10.20.30.1",
-          launch: "mstsc /v:127.0.0.1:13389",
+          launch: "mstsc /v:127.0.0.1:{forward}",
         },
       },
       has_credentials: false,
       has_config: true,
+      config_text: "[Interface]\nAddress = 10.20.30.2/32\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n\n[Peer]\nPublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\nEndpoint = vpn.example.com:51820\nAllowedIPs = 10.20.30.0/24\n",
     },
   ],
   [
@@ -130,6 +131,7 @@ const DEMO_EDITOR = new Map<string, BottleEditorDataWire>([
       },
       has_credentials: true,
       has_config: true,
+      config_text: "client\ndev tun\nproto udp\nremote vpn-b.example.com 1194\nauth-user-pass\n",
     },
   ],
   [
@@ -144,6 +146,7 @@ const DEMO_EDITOR = new Map<string, BottleEditorDataWire>([
       },
       has_credentials: false,
       has_config: true,
+      config_text: "client\ndev tun\nproto udp\nremote vpn-test.example.com 1194\n",
     },
   ],
   [
@@ -161,6 +164,7 @@ const DEMO_EDITOR = new Map<string, BottleEditorDataWire>([
       },
       has_credentials: false,
       has_config: false,
+      config_text: null,
     },
   ],
 ]);
@@ -270,6 +274,9 @@ export function mountDemo(down: boolean, view?: string | null): void {
         pushState(id);
         pushLog("bottle.stopped", `бутылка ${id} остановлена`);
       }, 700);
+    },
+    launchRdp: async (id, port) => {
+      pushLog("rdp.launch", `демо: RDP ${id} на 127.0.0.1:${port}`);
     },
     stopDaemon: async () => {
       daemonAlive = false;
@@ -409,6 +416,7 @@ export function mountDemo(down: boolean, view?: string | null): void {
         },
         has_credentials: hasCreds,
         has_config: args.kind === "env",
+        config_text: args.kind === "env" ? (args.config_text ?? null) : null,
       });
       dispatchBottlesChanged({
         action: args.is_edit ? "updated" : "created",

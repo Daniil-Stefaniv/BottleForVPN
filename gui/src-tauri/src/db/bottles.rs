@@ -31,7 +31,7 @@ pub struct BottleListRow {
     pub id: String,
     pub name: String,
     pub kind: BottleKind,
-    /// Протокол env-бутылки (`wireguard`/`openvpn`); у host — `None`.
+    /// Проводное имя протокола env-бутылки; у host — `None`.
     pub protocol: Option<String>,
     /// Сохранены ли логин/пароль в хранилище.
     pub has_credentials: bool,

@@ -5,6 +5,7 @@
 //! [`netns::netns_down`] напрямую.
 
 pub mod bottles;
+pub mod connectors;
 pub mod control;
 pub mod error;
 pub mod netns;

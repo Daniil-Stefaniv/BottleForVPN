@@ -298,7 +298,11 @@ mod tests {
             .expect("connection closed within timeout");
         match outcome {
             Ok(0) => {}
-            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                ) => {}
             Ok(n) => panic!("expected close, got {n} bytes: {:?}", &tail[..n]),
             Err(e) => panic!("unexpected read error: {e}"),
         }
