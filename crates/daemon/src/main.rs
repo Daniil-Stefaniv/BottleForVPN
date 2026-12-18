@@ -208,7 +208,7 @@ pub async fn serve_daemon(
     #[cfg(windows)]
     {
         println!("Канал управления: {}", bottle_core::ipc::DAEMON_PIPE);
-        let wsl: Arc<dyn appliance::WslRunner> = Arc::new(appliance::RealWsl);
+        let wsl: Arc<dyn appliance::WslRunner> = Arc::new(appliance::RealWsl::default());
         let connect = Arc::new(manager::RealAgentConnect::new(
             Arc::clone(&wsl),
             data_dir,

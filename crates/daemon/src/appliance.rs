@@ -1,11 +1,13 @@
 //! Импорт WSL-апплайенса, провижининг токена, соединение с агентом.
 //!
 //! [`ensure_appliance`] идемпотентен: если дистрибуция `pogrebok`
-//! уже импортирован, используется локально сохранённый токен (его
-//! отсутствие фатально — восстановить токен нельзя); свежий импорт
-//! генерирует токен, записывает его в VM (`/etc/bottle-agent/token`,
-//! stdin команды `cat`) и сохраняет локальную копию в хранилище
-//! (права 0600). Затем аплаенс будится, по `/sbin/ip -4 -o addr show
+//! уже импортирована, используется локально сохранённый токен. Утерянная
+//! или пустая локальная копия восстанавливается из VM; если токена нет
+//! в обеих копиях, демон перевыпускает его и перезапускает только свою
+//! дистрибуцию — удалять и заново импортировать appliance не нужно.
+//! Свежий импорт генерирует токен, записывает его в VM
+//! (`/etc/bottle-agent/token`, stdin команды `cat`) и сохраняет локальную
+//! копию в хранилище (права 0600). Затем аплаенс будится, по `/sbin/ip -4 -o addr show
 //! scope global` узнаётся его адрес в сети WSL NAT (BusyBox-совместимо —
 //! `hostname -I` в Alpine отсутствует; путь абсолютный, т.к. PATH у
 //! `wsl --exec` минимален) и открывается control-соединение с агентом:
@@ -35,8 +37,11 @@ pub const DISTRIBUTION: &str = "pogrebok";
 /// Отдельная glibc-дистрибуция для официальных пакетов КриптоПро NGate.
 pub const NGATE_DISTRIBUTION: &str = "pogrebok-ngate";
 
-/// Порт control-сервера агента внутри аплаенса (спека §4.3).
+/// Порт control-сервера основного appliance (спека §4.3).
 pub const AGENT_PORT: u16 = 7777;
+
+/// Отдельный control-порт NGate: дистрибуции WSL2 используют общий IP.
+pub const NGATE_AGENT_PORT: u16 = 7778;
 
 /// Подкаталог каталога данных демона под файлы дистрибутива
 /// (куда `wsl --import` раскладывает VHD).
@@ -107,6 +112,21 @@ pub trait WslRunner: Send + Sync {
     fn distribution(&self) -> &'static str {
         DISTRIBUTION
     }
+
+    /// TCP-порт control-сервера этой дистрибуции. У WSL2-дистрибуций общий
+    /// IP, поэтому каждому одновременно работающему appliance нужен свой порт.
+    fn control_port(&self) -> u16 {
+        AGENT_PORT
+    }
+
+    /// Удерживает WSL-дистрибуцию работающей после завершения коротких
+    /// `wsl.exe --exec …`. На inbox-WSL boot-команда агента не создаёт
+    /// клиентский сеанс: без отдельного keepalive VM автоматически
+    /// останавливается примерно через 15 секунд и рвёт control-соединение.
+    /// Тестовые runner'ы по умолчанию ничего не запускают.
+    fn keep_alive(&self, _distribution: &'static str) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Перенаправляет существующий идемпотентный lifecycle appliance в другую
@@ -146,14 +166,73 @@ impl WslRunner for DistributionWsl {
     fn distribution(&self) -> &'static str {
         self.distribution
     }
+
+    fn control_port(&self) -> u16 {
+        if self.distribution == NGATE_DISTRIBUTION {
+            NGATE_AGENT_PORT
+        } else {
+            AGENT_PORT
+        }
+    }
+
+    fn keep_alive(&self, _distribution: &'static str) -> io::Result<()> {
+        self.inner.keep_alive(self.distribution)
+    }
 }
 
 /// Реальный исполнитель: `wsl.exe` на узле Windows.
 #[cfg(windows)]
-pub struct RealWsl;
+#[derive(Default)]
+pub struct RealWsl {
+    /// Долгоживущие клиентские сеансы по одному на дистрибуцию. Дескрипторы
+    /// принадлежат демону: при его завершении keepalive не остаётся сиротой.
+    keepalives: std::sync::Mutex<std::collections::HashMap<&'static str, std::process::Child>>,
+}
 
 #[cfg(windows)]
 impl RealWsl {
+    /// Запускает один скрытый клиентский сеанс на дистрибуцию. Живой сеанс
+    /// переиспользуется; завершившийся (например, после `wsl --terminate`)
+    /// заменяется новым при следующем пробуждении appliance.
+    fn keep_alive_sync(&self, distribution: &'static str) -> io::Result<()> {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let mut keepalives = self
+            .keepalives
+            .lock()
+            .map_err(|_| io::Error::other("блокировка WSL keepalive повреждена"))?;
+        if let Some(child) = keepalives.get_mut(distribution) {
+            match child.try_wait() {
+                Ok(None) => return Ok(()),
+                Ok(Some(_)) => {
+                    keepalives.remove(distribution);
+                }
+                Err(error) => {
+                    tracing::warn!(distribution, %error, "не удалось проверить WSL keepalive");
+                    keepalives.remove(distribution);
+                }
+            }
+        }
+
+        let child = Command::new("wsl.exe")
+            .args(["-d", distribution, "--exec", "/bin/sleep", "2147483647"])
+            .env("WSL_UTF8", "1")
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| {
+                io::Error::other(format!(
+                    "не удалось запустить WSL keepalive для {distribution}: {error}"
+                ))
+            })?;
+        tracing::info!(distribution, "запущен клиентский сеанс удержания WSL");
+        keepalives.insert(distribution, child);
+        Ok(())
+    }
+
     /// Блокирующее выполнение wsl.exe; вызывается из `spawn_blocking`.
     fn run_sync(args: Vec<String>, stdin: Option<Vec<u8>>) -> io::Result<String> {
         use std::io::Write;
@@ -231,6 +310,23 @@ impl WslRunner for RealWsl {
             .await
             .map_err(|e| io::Error::other(format!("задача wsl.exe отменена: {e}")))?
     }
+
+    fn keep_alive(&self, distribution: &'static str) -> io::Result<()> {
+        self.keep_alive_sync(distribution)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for RealWsl {
+    fn drop(&mut self) {
+        let Ok(keepalives) = self.keepalives.get_mut() else {
+            return;
+        };
+        for (_, mut child) in keepalives.drain() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 /// Гарантирует, что аплаенс импортирован, токен провижен, агент
@@ -245,14 +341,21 @@ pub async fn ensure_appliance(
     rootfs_tar: &Path,
     connect_timeout: Duration,
 ) -> Result<ApplianceHandle, DaemonError> {
-    ensure_appliance_with_port(wsl, data_root, rootfs_tar, connect_timeout, AGENT_PORT).await
+    ensure_appliance_with_port(
+        wsl,
+        data_root,
+        rootfs_tar,
+        connect_timeout,
+        wsl.control_port(),
+    )
+    .await
 }
 
 /// `pogrebok upgrade` (спека §11): снос дистрибуции аплаенса и
 /// пере-импорт из `rootfs_tar`. Профили и настройки живут в `<data>`
-/// и не трогаются; локальный токен удаляется ДО пере-импорта —
-/// иначе ensure увидит «дистрибуция установлена» без токена и
-/// ответит «токен утерян». Возвращает версию нового аплаенса (из
+/// и не трогаются; локальный токен удаляется ДО пере-импорта,
+/// чтобы свежая установка гарантированно выпустила новую пару копий.
+/// Возвращает версию нового аплаенса (из
 /// `HelloAck`; несовместимая версия отвергается handshake).
 ///
 /// Ошибка `--unregister` (дистрибуции нет) не фатальна: upgrade на
@@ -269,7 +372,7 @@ pub async fn upgrade_appliance(
         data_root,
         rootfs_tar,
         connect_timeout,
-        AGENT_PORT,
+        wsl.control_port(),
         force,
     )
     .await
@@ -361,24 +464,28 @@ async fn ensure_appliance_with_port(
     connect_timeout: Duration,
     port: u16,
 ) -> Result<ApplianceHandle, DaemonError> {
-    let token = provision_token(wsl, data_root, rootfs_tar).await?;
-    // До двух попыток handshake. Агент может помнить ДРУГОЙ токен
-    // (рассинхрон локальной копии и `/etc/bottle-agent/token` в VM —
-    // гонка провижининга при свежем импорте или ручной unregister с
-    // последующим восстановлением из другой копии): AUTH лечится
-    // перезаписью НАШЕГО токена в VM и перезапуском VM — при загрузке
-    // агент перечитывает файл. Локальная копия при этом не меняется.
+    let mut token = provision_token(wsl, data_root, rootfs_tar).await?;
+    // До двух попыток handshake. Агент может помнить токен, отличный от
+    // локальной копии (например, он создал свой до завершения провижининга).
+    // Действующий файл в VM — лучший кандидат: восстанавливаем локальную
+    // копию ИЗ VM, перезапускаем только эту дистрибуцию и повторяем Hello
+    // с VM-токеном. Если файла в VM нет, перевыпускаем токен на обе стороны.
     for attempt in 1..=2 {
         match connect_and_handshake(wsl, &token, port, connect_timeout).await {
             Ok(handle) => return Ok(handle),
             Err(DaemonError::ApplianceTokenLost) if attempt == 1 => {
                 tracing::warn!(
-                    "агент отверг токен (AUTH): перезаписываю токен в VM и перезапускаю её"
+                    distribution = wsl.distribution(),
+                    "агент отверг токен (AUTH): восстанавливаю его из VM и перезапускаю дистрибуцию"
                 );
-                write_token_into_vm(wsl, &token).await?;
-                if let Err(error) = wsl.run(&["--terminate", DISTRIBUTION], None).await {
-                    tracing::warn!(%error, "wsl --terminate не удался — повторяю handshake как есть");
-                }
+                token = match read_token_from_vm(wsl, data_root).await {
+                    Ok(vm_token) => {
+                        restart_appliance(wsl).await;
+                        vm_token
+                    }
+                    Err(DaemonError::ApplianceTokenLost) => reissue_token(wsl, data_root).await?,
+                    Err(error) => return Err(error),
+                };
             }
             Err(error) => return Err(error),
         }
@@ -462,32 +569,80 @@ async fn provision_token(
         "дистрибутив аплаенса импортирован"
     );
 
-    write_token_into_vm(wsl, &token).await?;
-    crate::paths::atomic_write(
-        &crate::paths::appliance_token_path(data_root),
-        token.as_bytes(),
-    )?;
-    // Запись токена — первая команда, разбудившая VM: агент из
-    // wsl.conf [boot] мог стартовать раньше `cat` и создать СВОЙ токен
-    // (он кэшируется в памяти агента). Перезапускаем VM, чтобы агент
-    // гарантированно перечитал файл с нашим токеном. Если terminate не
-    // удался — страховкой сработает AUTH-самолечение в ensure.
-    if let Err(error) = wsl.run(&["--terminate", DISTRIBUTION], None).await {
-        tracing::warn!(%error, "wsl --terminate после провижининга не удался — продолжаю");
-    }
+    store_token_and_restart(wsl, data_root, &token).await?;
     Ok(token)
 }
 
 /// Читает токен из локальной копии хранилища (ветка «дистрибутив уже
-/// импортирован»). Локальная копия утеряна (например, upgrade 0.2.4 мог
-/// удалить её при неудачном unregister) — токен восстанавливается из VM,
-/// где агент хранит его в `/etc/bottle-agent/token`; если и там его нет —
-/// [`DaemonError::ApplianceTokenLost`].
+/// импортирована»). Отсутствующая или пустая локальная копия сначала
+/// восстанавливается из `/etc/bottle-agent/token` в VM. Если VM-копии
+/// тоже нет, выпускается новый случайный токен: дистрибуция, корневые
+/// файлы и настройки appliance при этом сохраняются.
 async fn local_token(wsl: &dyn WslRunner, data_root: &Path) -> Result<String, DaemonError> {
     match read_local_token(data_root) {
         Ok(token) => Ok(token),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => read_token_from_vm(wsl, data_root).await,
-        Err(e) => Err(e.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            recover_missing_token(wsl, data_root).await
+        }
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            // Windows не умеет заменять существующую цель через rename.
+            // Пустой файл уже непригоден как резервная копия, поэтому убираем
+            // его перед атомарным восстановлением из VM или перевыпуском.
+            tracing::warn!(%error, "локальный токен повреждён — восстанавливаю его");
+            fs::remove_file(crate::paths::appliance_token_path(data_root))?;
+            recover_missing_token(wsl, data_root).await
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Восстанавливает отсутствующий токен из VM либо перевыпускает его,
+/// если VM-копия тоже отсутствует или пуста.
+async fn recover_missing_token(
+    wsl: &dyn WslRunner,
+    data_root: &Path,
+) -> Result<String, DaemonError> {
+    match read_token_from_vm(wsl, data_root).await {
+        Ok(token) => Ok(token),
+        Err(DaemonError::ApplianceTokenLost) => reissue_token(wsl, data_root).await,
+        Err(error) => Err(error),
+    }
+}
+
+/// Перевыпускает токен без unregister/import: записывает новый секрет в VM,
+/// сохраняет локальную копию и перезапускает только целевую дистрибуцию.
+async fn reissue_token(wsl: &dyn WslRunner, data_root: &Path) -> Result<String, DaemonError> {
+    let token = generate_token()?;
+    tracing::warn!(
+        distribution = wsl.distribution(),
+        "токен отсутствует в обеих копиях — перевыпускаю его без сброса appliance"
+    );
+    store_token_and_restart(wsl, data_root, &token).await?;
+    Ok(token)
+}
+
+/// Сохраняет токен на обеих сторонах и перезапускает VM, чтобы агент
+/// гарантированно перечитал файл вместо использования кэша в памяти.
+async fn store_token_and_restart(
+    wsl: &dyn WslRunner,
+    data_root: &Path,
+    token: &str,
+) -> Result<(), DaemonError> {
+    write_token_into_vm(wsl, token).await?;
+    crate::paths::atomic_write(
+        &crate::paths::appliance_token_path(data_root),
+        token.as_bytes(),
+    )?;
+    restart_appliance(wsl).await;
+    Ok(())
+}
+
+/// Перезапускает только appliance, которому принадлежит runner. Ошибку
+/// terminate не скрываем в журнале; последующий handshake покажет, удалось
+/// ли агенту перечитать токен. Глобальный `wsl --shutdown` здесь не нужен.
+async fn restart_appliance(wsl: &dyn WslRunner) {
+    if let Err(error) = wsl.run(&["--terminate", DISTRIBUTION], None).await {
+        tracing::warn!(%error, "wsl --terminate после восстановления токена не удался — продолжаю");
     }
 }
 
@@ -527,8 +682,8 @@ async fn read_token_from_vm(wsl: &dyn WslRunner, data_root: &Path) -> Result<Str
 
 /// Читает локальную копию токена (пробелы по краям игнорируются).
 ///
-/// `NotFound` передаётся наверх как есть — вызывающий превращает его
-/// в [`DaemonError::ApplianceTokenLost`].
+/// `NotFound` и `InvalidData` передаются наверх: вызывающий восстанавливает
+/// копию из VM либо перевыпускает токен без удаления дистрибутивы.
 fn read_local_token(data_root: &Path) -> io::Result<String> {
     let raw = fs::read_to_string(crate::paths::appliance_token_path(data_root))?;
     let token = raw.trim();
@@ -564,10 +719,51 @@ async fn write_token_into_vm(wsl: &dyn WslRunner, token: &str) -> Result<(), Dae
     Ok(())
 }
 
-/// Будит аплаенс: любой запуск команды поднимает VM с агентом.
+/// Возвращает команду, которая гарантирует наличие собственного агента VM.
+/// Основной appliance сохраняет старую команду без `--control-port` для
+/// совместимости; NGate слушает отдельный порт в общей сети WSL2.
+fn agent_start_script(control_port: u16) -> String {
+    let port_arg = if control_port == AGENT_PORT {
+        String::new()
+    } else {
+        format!(" --control-port {control_port}")
+    };
+    format!(
+        "set -eu; \
+         lock=/run/bottle-agent-start.lock; \
+         if mkdir \"$lock\" 2>/dev/null; then \
+           trap 'rmdir \"$lock\"' EXIT INT TERM; \
+           running=false; \
+           for cmdline in /proc/[0-9]*/cmdline; do \
+             [ -r \"$cmdline\" ] || continue; \
+             cmd=\"$(tr '\\000' ' ' < \"$cmdline\" 2>/dev/null)\" || continue; \
+             case \"$cmd\" in \
+               \"/bin/bottle-agent serve \"*) running=true; break ;; \
+             esac; \
+           done; \
+           if [ \"$running\" = false ]; then \
+             nohup /bin/bottle-agent serve --boot{port_arg} \
+               </dev/null >/tmp/bottle-agent.log 2>&1 & \
+           fi; \
+         fi"
+    )
+}
+
+/// Будит appliance и гарантирует запуск его собственного control-агента.
+/// Это важно для inbox-WSL, где `[boot] command` из wsl.conf мог не выполниться.
 async fn wake(wsl: &dyn WslRunner) -> Result<(), DaemonError> {
     wsl.run(&["-d", DISTRIBUTION, "--exec", "/bin/true"], None)
         .await?;
+    let start_script = agent_start_script(wsl.control_port());
+    wsl.run(
+        &["-d", DISTRIBUTION, "--exec", "/bin/sh", "-c", &start_script],
+        None,
+    )
+    .await?;
+    // Только ПОСЛЕ клиентских команд: если прежний keepalive завершился
+    // вместе с terminate, здесь уже виден его конечный статус и можно
+    // безопасно создать сеанс для нового экземпляра VM.
+    wsl.keep_alive(wsl.distribution())?;
     Ok(())
 }
 
@@ -783,12 +979,13 @@ impl ApplianceHandle {
         read_reply(&mut self.conn, REPLY_TIMEOUT).await
     }
 
-    /// Жив ли агент: `Status` без id должен вернуться `Status`.
+    /// Жив ли агент и все его туннели: `Status` без id должен вернуться
+    /// `Status`, а каждая зарегистрированная бутылка — остаться `up`.
     pub async fn alive(&mut self) -> bool {
-        matches!(
-            self.send(AgentRequest::Status { id: None }).await,
-            Ok(AgentReply::Status { .. })
-        )
+        match self.send(AgentRequest::Status { id: None }).await {
+            Ok(AgentReply::Status { bottles }) => bottles.iter().all(|bottle| bottle.state == "up"),
+            _ => false,
+        }
     }
 }
 
@@ -913,6 +1110,7 @@ mod tests {
         /// (симптом: VHD заблокирован работающей VM).
         unregister_failures: std::sync::atomic::AtomicUsize,
         calls: Mutex<Vec<Call>>,
+        keepalives: Mutex<Vec<&'static str>>,
         token: SharedToken,
     }
 
@@ -922,6 +1120,7 @@ mod tests {
                 installed: std::sync::atomic::AtomicBool::new(installed),
                 unregister_failures: std::sync::atomic::AtomicUsize::new(0),
                 calls: Mutex::new(Vec::new()),
+                keepalives: Mutex::new(Vec::new()),
                 token: SharedToken::default(),
             }
         }
@@ -987,6 +1186,10 @@ mod tests {
                             self.token.set(token.trim().to_string());
                             return Ok(String::new());
                         }
+                        if script.contains("nohup /bin/bottle-agent serve --boot") {
+                            assert_eq!(stdin, None, "запуск агента не принимает stdin");
+                            return Ok(String::new());
+                        }
                     }
                     // wake: `wsl -d pogrebok --exec /bin/true`
                     Some(&"/bin/true") => return Ok(String::new()),
@@ -1018,6 +1221,11 @@ mod tests {
                 }
             }
             panic!("фейковый wsl: неожиданные аргументы {args:?}");
+        }
+
+        fn keep_alive(&self, distribution: &'static str) -> io::Result<()> {
+            self.keepalives.lock().unwrap().push(distribution);
+            Ok(())
         }
     }
 
@@ -1217,6 +1425,7 @@ mod tests {
         let inner = Arc::new(FakeWsl::new(false));
         let mapped = DistributionWsl::new(inner.clone(), NGATE_DISTRIBUTION);
         assert_eq!(mapped.distribution(), NGATE_DISTRIBUTION);
+        assert_eq!(mapped.control_port(), NGATE_AGENT_PORT);
         assert!(is_distribution_installed(
             "pogrebok\r\npogrebok-ngate\r\n",
             NGATE_DISTRIBUTION
@@ -1260,6 +1469,63 @@ mod tests {
                 r"C:\data\pogrebok",
                 r"C:\ bundles\pogrebok-rootfs.tar.gz",
             ]
+        );
+
+        mapped
+            .keep_alive(DISTRIBUTION)
+            .expect("keepalive перенаправлен");
+        assert_eq!(
+            inner.keepalives.lock().unwrap().as_slice(),
+            [NGATE_DISTRIBUTION],
+            "выделенный appliance удерживает свою дистрибуцию, а не основную"
+        );
+    }
+
+    #[tokio::test]
+    async fn wake_starts_agent_and_keepalive_after_client_command() {
+        let wsl = FakeWsl::new(true);
+        wake(&wsl).await.expect("аплаенс пробуждён");
+
+        let calls = wsl.calls();
+        assert_eq!(calls[0].args(), ["-d", DISTRIBUTION, "--exec", "/bin/true"]);
+        assert_eq!(
+            &calls[1].args()[..5],
+            ["-d", DISTRIBUTION, "--exec", "/bin/sh", "-c"]
+        );
+        assert!(calls[1].args()[5].contains("nohup /bin/bottle-agent serve --boot"));
+        assert!(
+            !calls[1].args()[5].contains("--control-port"),
+            "основной appliance совместим с прежним агентом на порту 7777"
+        );
+        assert_eq!(
+            wsl.keepalives.lock().unwrap().as_slice(),
+            [DISTRIBUTION],
+            "boot-процесс агента сам по себе не удерживает inbox-WSL"
+        );
+    }
+
+    #[tokio::test]
+    async fn ngate_wake_starts_agent_on_dedicated_control_port() {
+        let inner = Arc::new(FakeWsl::new(true));
+        let mapped = DistributionWsl::new(inner.clone(), NGATE_DISTRIBUTION);
+        wake(&mapped).await.expect("NGate appliance пробуждён");
+
+        let calls = inner.calls();
+        assert_eq!(
+            calls[0].args(),
+            ["-d", NGATE_DISTRIBUTION, "--exec", "/bin/true"]
+        );
+        assert_eq!(
+            &calls[1].args()[..5],
+            ["-d", NGATE_DISTRIBUTION, "--exec", "/bin/sh", "-c"]
+        );
+        assert!(
+            calls[1].args()[5].contains("nohup /bin/bottle-agent serve --boot --control-port 7778")
+        );
+        assert_eq!(
+            inner.keepalives.lock().unwrap().as_slice(),
+            [NGATE_DISTRIBUTION],
+            "NGate удерживает только собственную дистрибуцию"
         );
     }
 
@@ -1580,18 +1846,106 @@ mod tests {
         let _ = addr; // handshake не нужен — проверяется сам provision_token
     }
 
-    /// Ни локальной копии, ни токена в VM (битый импорт) — честный
-    /// ApplianceTokenLost с советом `wsl --unregister`.
+    /// Пустой локальный файл не блокирует восстановление: на Windows его
+    /// нельзя заменить rename напрямую, поэтому сначала удаляем повреждённую
+    /// копию, затем атомарно сохраняем действующий VM-токен.
     #[tokio::test]
-    async fn lost_local_token_without_vm_copy_is_token_lost() {
+    async fn empty_local_token_is_recovered_from_vm() {
+        let (_tmp, root, rootfs) = test_data();
+        std::fs::write(crate::paths::appliance_token_path(&root), " \r\n").unwrap();
+        let wsl = FakeWsl::new(true);
+        wsl.token.set("vm-token".to_string());
+
+        let token = provision_token(&wsl, &root, &rootfs)
+            .await
+            .expect("пустая локальная копия восстановлена из VM");
+
+        assert_eq!(token, "vm-token");
+        assert_eq!(
+            std::fs::read_to_string(crate::paths::appliance_token_path(&root)).unwrap(),
+            "vm-token"
+        );
+        let calls = wsl.calls();
+        assert!(
+            calls.iter().all(|call| !call
+                .args()
+                .iter()
+                .any(|arg| arg.contains("cat > /etc/bottle-agent/token"))),
+            "VM-токен не перевыпускается, если его можно переиспользовать: {calls:?}"
+        );
+    }
+
+    /// Общий lifecycle NGate перезапускает именно `pogrebok-ngate`:
+    /// основной `pogrebok` и остальные WSL-дистрибутивы не затрагиваются.
+    #[tokio::test]
+    async fn ngate_token_recovery_restarts_only_ngate_distribution() {
+        let (_tmp, root, _rootfs) = test_data();
+        let inner = Arc::new(FakeWsl::new(true));
+        let mapped = DistributionWsl::new(inner.clone(), NGATE_DISTRIBUTION);
+
+        let token = recover_missing_token(&mapped, &root)
+            .await
+            .expect("NGate-токен перевыпущен");
+
+        assert_eq!(inner.token.get().as_deref(), Some(token.as_str()));
+        assert_eq!(
+            std::fs::read_to_string(crate::paths::appliance_token_path(&root)).unwrap(),
+            token
+        );
+        let calls = inner.calls();
+        assert_eq!(position(&calls, "--terminate"), 2);
+        assert_eq!(calls[2].args(), ["--terminate", NGATE_DISTRIBUTION]);
+        assert!(calls.iter().any(|call| {
+            call.args()
+                .starts_with(&["-d", NGATE_DISTRIBUTION, "--exec", "/bin/sh"])
+        }));
+        assert!(
+            calls
+                .iter()
+                .all(|call| call.args()[0] != "--shutdown" && call.args()[0] != "--unregister"),
+            "восстановление NGate не трогает другие дистрибутивы: {calls:?}"
+        );
+    }
+
+    /// Ни локальной копии, ни токена в VM: демон перевыпускает токен,
+    /// успешно проходит handshake и не трогает регистрацию дистрибутивы.
+    #[tokio::test]
+    async fn lost_local_and_vm_tokens_are_reissued_without_reset() {
         let (_tmp, root, rootfs) = test_data();
         let wsl = FakeWsl::new(true);
+        let addr = spawn_fake_agent(
+            AgentScenario::Happy {
+                answer_requests: usize::MAX,
+            },
+            wsl.token.clone(),
+        )
+        .await;
 
-        let error = provision_token(&wsl, &root, &rootfs)
-            .await
-            .expect_err("токена нет нигде");
+        let handle =
+            ensure_appliance_with_port(&wsl, &root, &rootfs, Duration::from_secs(5), addr.port())
+                .await
+                .expect("токен перевыпущен без сброса appliance");
 
-        assert!(matches!(error, DaemonError::ApplianceTokenLost));
+        assert_eq!(handle.vm_ip, Ipv4Addr::LOCALHOST);
+        let local = std::fs::read_to_string(crate::paths::appliance_token_path(&root))
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(local.len(), 64);
+        assert_eq!(wsl.token.get().as_deref(), Some(local.as_str()));
+
+        let calls = wsl.calls();
+        let token_write = position(&calls, "cat > /etc/bottle-agent/token");
+        let terminate = position(&calls, "--terminate");
+        assert!(token_write < terminate, "запись до перезапуска: {calls:?}");
+        assert_eq!(calls[terminate].args(), ["--terminate", DISTRIBUTION]);
+        assert!(
+            calls.iter().all(|call| {
+                let args = call.args();
+                args[0] != "--unregister" && args[0] != "--import" && args[0] != "--shutdown"
+            }),
+            "восстановление не сбрасывает appliance и другие дистрибутивы: {calls:?}"
+        );
     }
 
     #[tokio::test]
@@ -1680,20 +2034,33 @@ mod tests {
         );
     }
 
+    /// Пустой файл в VM равнозначен отсутствию копии: выдаём новый токен,
+    /// после чего обычный handshake успешен.
     #[tokio::test]
-    async fn installed_without_local_token_reports_lost_token() {
+    async fn installed_with_empty_vm_token_self_heals() {
         let (_tmp, root, rootfs) = test_data();
-        let wsl = FakeWsl::new(true); // дистрибуция есть, файла токена нет
+        let wsl = FakeWsl::new(true);
+        wsl.token.set(String::new());
+        let addr = spawn_fake_agent(
+            AgentScenario::Happy {
+                answer_requests: usize::MAX,
+            },
+            wsl.token.clone(),
+        )
+        .await;
 
-        let error =
-            ensure_appliance_with_port(&wsl, &root, &rootfs, Duration::from_secs(1), AGENT_PORT)
+        let handle =
+            ensure_appliance_with_port(&wsl, &root, &rootfs, Duration::from_secs(5), addr.port())
                 .await
-                .expect_err("токен утерян");
+                .expect("пустой VM-токен перевыпущен");
 
-        assert!(matches!(error, DaemonError::ApplianceTokenLost));
+        assert_eq!(handle.vm_ip, Ipv4Addr::LOCALHOST);
+        assert!(wsl.token.get().is_some_and(|token| !token.is_empty()));
         assert!(
-            error.to_string().contains("wsl --unregister"),
-            "подсказка восстановления: {error}"
+            !std::fs::read_to_string(crate::paths::appliance_token_path(&root))
+                .unwrap()
+                .trim()
+                .is_empty()
         );
     }
 
@@ -1758,15 +2125,22 @@ mod tests {
             "{error:?}"
         );
         assert!(
-            error.to_string().contains("wsl --unregister"),
-            "подсказка восстановления: {error}"
+            error.to_string().contains("автоматическое восстановление"),
+            "остаётся запасной ручной сброс только после неудачного самолечения: {error}"
         );
     }
 
+    /// AUTH не приводит к навязыванию устаревшей локальной копии: сначала
+    /// читаем действующий VM-токен, восстанавливаем его локально и только
+    /// затем перезапускаем целевую дистрибуцию для сброса кэша агента.
     #[tokio::test]
-    async fn auth_mismatch_self_heals_by_rewriting_token_and_restarting_vm() {
+    async fn auth_mismatch_recovers_vm_token_and_restarts_vm() {
         let (_tmp, root, rootfs) = test_data();
-        std::fs::write(crate::paths::appliance_token_path(&root), "daemon-token\n").unwrap();
+        std::fs::write(
+            crate::paths::appliance_token_path(&root),
+            "stale-local-token\n",
+        )
+        .unwrap();
         let wsl = FakeWsl::new(true);
         wsl.token.set("agent-token".to_string());
         let addr = spawn_fake_agent_sequence(
@@ -1784,23 +2158,27 @@ mod tests {
                 .expect("AUTH-самолечение приводит к успешному handshake");
 
         assert_eq!(handle.vm_ip, Ipv4Addr::LOCALHOST);
-        assert_eq!(wsl.token.get().as_deref(), Some("daemon-token"));
+        assert_eq!(wsl.token.get().as_deref(), Some("agent-token"));
         assert_eq!(
             std::fs::read_to_string(crate::paths::appliance_token_path(&root)).unwrap(),
-            "daemon-token\n",
-            "локальная копия токена не меняется"
+            "agent-token",
+            "локальная копия синхронизирована с VM"
         );
         let calls = wsl.calls();
-        let token_write = position(&calls, "cat > /etc/bottle-agent/token");
-        assert_eq!(
-            calls[token_write].stdin,
-            Some(b"daemon-token\n".to_vec()),
-            "в VM перезаписывается токен из локальной копии"
-        );
+        let token_read = position(&calls, "/etc/bottle-agent/token");
         let terminate = position(&calls, "--terminate");
         assert!(
-            token_write < terminate,
-            "после записи токена VM перезапускается: {calls:?}"
+            token_read < terminate,
+            "после чтения VM-токена дистрибуция перезапускается: {calls:?}"
+        );
+        assert!(
+            calls.iter().all(|call| {
+                !call
+                    .args()
+                    .iter()
+                    .any(|arg| arg.contains("cat > /etc/bottle-agent/token"))
+            }),
+            "действующий VM-токен не перезаписывается устаревшей локальной копией: {calls:?}"
         );
     }
 

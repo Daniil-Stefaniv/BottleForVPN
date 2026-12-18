@@ -23,6 +23,8 @@ bytes = "1"
 libc = "0.2"
 # Энтропия токена на Windows (token.rs): /dev/urandom там нет.
 getrandom = "0.3"
+# Публичный сертификат NGate переносится внутри служебной директивы профиля.
+base64 = "0.22"
 
 [dev-dependencies]
 # Интеграционные тесты (wg_handshake, bottles_e2e, openvpn_e2e) входят в

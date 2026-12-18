@@ -55,7 +55,11 @@ if ($LASTEXITCODE -ne 0) { throw "cargo build --release не удался" }
 
 # Раскладка portable.
 $layout = "dist/portable/Pogrebok"
-if (Test-Path $layout) { Remove-Item -Recurse -Force $layout }
+if (Test-Path $layout) {
+    # Папка может быть текущим каталогом другого процесса: Windows запрещает
+    # удалить сам корень, но позволяет безопасно заменить всё его содержимое.
+    Get-ChildItem -LiteralPath $layout -Force | Remove-Item -Recurse -Force
+}
 New-Item -ItemType Directory -Force -Path "$layout/appliance" | Out-Null
 
 Copy-Item "target/release/pogrebok.exe"        $layout
@@ -100,8 +104,8 @@ if ($ngateIncluded) {
     } else {
         "  - NGate не включён: нужен appliance из ваших официальных пакетов КриптоПро."
     })
-    "  - Host-бутылки (фирменные VPN-клиенты) требуют службу маршрутов:"
-    "    запустите от администратора  pogrebok-svc.exe --install"
+    "  - Host-бутылки — legacy: создание скрыто, существующие профили доступны."
+    "    Для них нужна служба маршрутов: pogrebok-svc.exe --install (от администратора)."
     ""
     "Начало работы:"
     "  1) pogrebok-gui.exe   (приложение; при первом запуске — мастер-пароль)"

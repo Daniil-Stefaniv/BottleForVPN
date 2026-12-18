@@ -125,6 +125,9 @@ pub struct NetnsHandle {
     /// (`wg::tunnel_up_wg`/`wg::tunnel_down`, задача 10);
     /// `None`, пока туннель не поднят.
     pub tunnel_child: Option<Child>,
+    /// Вспомогательная служба коннектора в том же namespace (NGate `ngatetun`).
+    /// Отдельно управляется агентом, чтобы её локальный сокет был доступен клиенту.
+    pub helper_child: Option<Child>,
     /// Задачи мостов в default namespace (SOCKS5 + пробросы).
     pub bridge_tasks: JoinSet<()>,
 }
@@ -209,6 +212,7 @@ pub async fn netns_up(
             slot: *slot,
             relay_child,
             tunnel_child: None,
+            helper_child: None,
             bridge_tasks,
         }),
         Err(error) => {
@@ -272,6 +276,7 @@ pub fn netns_down(handle: NetnsHandle) -> Result<(), AgentError> {
         slot,
         mut relay_child,
         tunnel_child,
+        helper_child,
         mut bridge_tasks,
         ..
     } = handle;
@@ -286,9 +291,15 @@ pub fn netns_down(handle: NetnsHandle) -> Result<(), AgentError> {
     // удаления имени из /run/netns.
     if let Some(mut tunnel_child) = tunnel_child {
         if let Err(error) = tunnel_child.kill() {
-            tracing::warn!(%error, "не удалось остановить wireguard-процесс {ns_name}");
+            tracing::warn!(%error, "не удалось остановить процесс туннеля {ns_name}");
         }
         let _ = tunnel_child.wait();
+    }
+    if let Some(mut helper_child) = helper_child {
+        if let Err(error) = helper_child.kill() {
+            tracing::warn!(%error, "не удалось остановить службу коннектора {ns_name}");
+        }
+        let _ = helper_child.wait();
     }
 
     bridge_tasks.abort_all();

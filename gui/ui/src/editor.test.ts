@@ -1,5 +1,5 @@
 // Тесты редактора бутылки (Task 16, бриф Step 1): валидация и
-// автогенерация id, переключатель env/host меняет поля, креды для всех
+// автогенерация id, создание только в Linux и legacy-редактирование host, креды для всех
 // env-протоколов кроме WireGuard, дубль id — ошибкой в поле, баннер
 // «после перезапуска» и запрет удаления у поднятой бутылки, удаление
 // с подтверждением. Мост GuiApi и окружение окна — заглушки.
@@ -31,10 +31,14 @@ function makeGuiApi(overrides: Partial<GuiApi> = {}): GuiApi {
     setSetting: vi.fn(async () => {}),
     applyWindowSize: vi.fn(async () => {}),
     updateCredentials: vi.fn(async () => {}),
+    updateBottleCredentials: vi.fn(async () => {}),
     logEvent: vi.fn(async () => {}),
     openEditor: vi.fn(async () => {}),
     getBottle: vi.fn(async () => null),
     saveBottle: vi.fn(async () => {}),
+    exportProfiles: vi.fn(async () => 0),
+    importProfiles: vi.fn(async () => ({ created: 0, updated: 0, requires_confirmation: false, conflicts: [] })),
+    importBottle: vi.fn(async () => ({ kind: "config" as const, updated: 1, requires_confirmation: false, description: "текстовый VPN-конфиг" })),
     deleteBottle: vi.fn(async () => {}),
     ...overrides,
   };
@@ -96,7 +100,10 @@ const EDITOR_DATA: BottleEditorDataWire = {
     },
   },
   has_credentials: false,
+  vpn_username: null,
   has_config: true,
+  has_rdp_credentials: false,
+  rdp_username: null,
   config_text: "[Interface]\nAddress = 10.20.30.2/32\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nDNS = 10.20.30.1\n\n[Peer]\nPublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\nEndpoint = vpn.example.com:51820\nAllowedIPs = 10.20.30.0/24\nTable = 42\n",
 };
 
@@ -148,17 +155,60 @@ describe("форма создания", () => {
     expect(root.querySelector<HTMLInputElement>("#e-id")?.value).toBe("custom-id");
   });
 
-  it("переключатель env/host меняет набор полей", async () => {
+  it("создание предлагает только Linux-окружение, без переключателя на host", async () => {
     const { root } = await boot({ id: null, state: null });
-    expect(
-      root.querySelector<HTMLElement>("#e-section-env")?.hidden,
-    ).toBe(false);
-    root.querySelector<HTMLButtonElement>('[data-kind="host"]')?.click();
-    expect(root.querySelector<HTMLElement>("#e-section-env")?.hidden).toBe(true);
-    expect(root.querySelector<HTMLElement>("#e-section-host")?.hidden).toBe(false);
-    root.querySelector<HTMLButtonElement>('[data-kind="env"]')?.click();
     expect(root.querySelector<HTMLElement>("#e-section-env")?.hidden).toBe(false);
     expect(root.querySelector<HTMLElement>("#e-section-host")?.hidden).toBe(true);
+    expect(root.querySelector('[data-kind="host"]')).toBeNull();
+    expect(root.querySelector("#e-kind")).toBeNull();
+  });
+
+  it("обязательные параметры зависят от протокола, остальные свёрнуты", async () => {
+    const { root } = await boot({ id: null, state: null });
+    const protocol = root.querySelector<HTMLSelectElement>("#e-protocol")!;
+    const optional = root.querySelector<HTMLDetailsElement>("#e-config-optional")!;
+    const expected: Record<string, string[]> = {
+      wireguard: ["e-cfg-gateway", "e-cfg-port", "e-cfg-wg-address", "e-cfg-wg-private-key", "e-cfg-wg-public-key", "e-cfg-wg-allowed-ips"],
+      openvpn: ["e-cfg-gateway", "e-cfg-port", "e-cfg-openvpn-proto"],
+      openconnect: ["e-cfg-gateway"],
+      openfortivpn: ["e-cfg-gateway", "e-cfg-port"],
+      "snx-rs": ["e-cfg-gateway", "e-cfg-snx-tunnel", "e-cfg-login-type"],
+      ngate: ["e-cfg-gateway"],
+    };
+    for (const [value, requiredIds] of Object.entries(expected)) {
+      protocol.value = value;
+      protocol.dispatchEvent(new Event("change"));
+      const actual = Array.from(
+        root.querySelectorAll<HTMLElement>("#e-config-required > [data-protocols]"),
+      ).map((field) => field.querySelector("input, select, textarea")?.id ?? "");
+      expect(actual.sort(), value).toEqual([...requiredIds].sort());
+      expect(optional.open, value).toBe(false);
+      const optionalVisible = Array.from(
+        root.querySelectorAll<HTMLElement>("#e-config-optional-fields > [data-protocols]"),
+      ).filter((field) => !field.hidden);
+      expect(optionalVisible.length, value).toBeGreaterThan(0);
+    }
+    protocol.value = "snx-rs";
+    protocol.dispatchEvent(new Event("change"));
+    expect(
+      root.querySelector("#e-cfg-port")?.closest("#e-config-optional-fields"),
+    ).not.toBeNull();
+  });
+
+  it("ошибка в необязательной группе раскрывает её", async () => {
+    const { root, api } = await boot({ id: null, state: null });
+    input(root, "#e-name", "Офис Б");
+    const protocol = root.querySelector<HTMLSelectElement>("#e-protocol")!;
+    protocol.value = "openfortivpn";
+    protocol.dispatchEvent(new Event("change"));
+    input(root, "#e-cfg-gateway", "vpn.example.com");
+    input(root, "#e-cfg-trusted-cert", "not-a-sha256");
+    const optional = root.querySelector<HTMLDetailsElement>("#e-config-optional")!;
+    expect(optional.open).toBe(false);
+    submit(root);
+    expect(optional.open).toBe(true);
+    expect(root.querySelector<HTMLElement>('.field-error[data-for="e-cfg-trusted-cert"]')?.hidden).toBe(false);
+    expect(api.saveBottle).not.toHaveBeenCalled();
   });
 
   it("чекбокс кредов доступен всем env-протоколам кроме WireGuard", async () => {
@@ -177,8 +227,6 @@ describe("форма создания", () => {
       protocol.value = "wireguard";
       protocol.dispatchEvent(new Event("change"));
     }
-    expect(row?.hidden).toBe(true);
-    root.querySelector<HTMLButtonElement>('[data-kind="host"]')?.click();
     expect(row?.hidden).toBe(true);
   });
 
@@ -288,6 +336,32 @@ describe("форма создания", () => {
     expect(host.close).not.toHaveBeenCalled();
   });
 
+  it("RDP: логин и пароль сохраняются отдельно от VPN-кредов", async () => {
+    const { root, api } = await boot({ id: null, state: null });
+    input(root, "#e-name", "Офис Б");
+    input(root, "#e-config", "C:\\vpn\\wg-office-b.conf");
+    root.querySelector<HTMLInputElement>("#e-save-rdp-creds")?.click();
+    submit(root);
+    expect(root.querySelector<HTMLElement>('.field-error[data-for="e-rdp-username"]')?.hidden).toBe(false);
+    expect(api.saveBottle).not.toHaveBeenCalled();
+
+    input(root, "#e-rdp-username", "DOMAIN\\ivan.petrov");
+    submit(root);
+    expect(root.querySelector<HTMLElement>('.field-error[data-for="e-rdp-password"]')?.hidden).toBe(false);
+    input(root, "#e-rdp-password", "rdp-test-password");
+    submit(root);
+    await until(() => expect(api.saveBottle).toHaveBeenCalledTimes(1));
+    const args = (api.saveBottle as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as SaveBottleArgsWire;
+    expect(args).toMatchObject({
+      save_credentials: false,
+      save_rdp_credentials: true,
+      rdp_username: "DOMAIN\\ivan.petrov",
+      rdp_password: "rdp-test-password",
+    });
+    expect(args.username).toBeUndefined();
+    expect(args.password).toBeUndefined();
+  });
+
   it("OpenVPN + чекбокс: второй шаг спрашивает логин/пароль", async () => {
     const { root, api, host } = await boot({ id: null, state: null });
     input(root, "#e-name", "Офис Б");
@@ -342,6 +416,7 @@ describe("форма редактирования", () => {
       "Изменить «Офис А»",
     );
     expect(root.querySelector<HTMLInputElement>("#e-id")?.readOnly).toBe(true);
+    expect(root.querySelector<HTMLDetailsElement>("#e-config-optional")?.open).toBe(false);
     expect(root.querySelector<HTMLElement>("#e-banner")?.hidden).toBe(false);
     const deleteBtn = root.querySelector<HTMLButtonElement>("#e-delete");
     expect(deleteBtn?.hidden).toBe(false);
@@ -397,7 +472,49 @@ describe("форма редактирования", () => {
     expect(host.close).not.toHaveBeenCalled();
   });
 
-  it("host-бутылка: поля клиента заполнены, секция env скрыта", async () => {
+  it("RDP: редактирование не возвращает пароль и пустое поле сохраняет прежний", async () => {
+    const data: BottleEditorDataWire = {
+      ...EDITOR_DATA,
+      has_rdp_credentials: true,
+      rdp_username: "DOMAIN\\ivan.petrov",
+    };
+    const { root, api } = await boot(
+      { id: "office-a", state: "stopped" },
+      { getBottle: vi.fn(async () => data) },
+    );
+    expect(root.querySelector<HTMLInputElement>("#e-save-rdp-creds")?.checked).toBe(true);
+    expect(root.querySelector<HTMLInputElement>("#e-rdp-username")?.value).toBe("DOMAIN\\ivan.petrov");
+    expect(root.querySelector<HTMLInputElement>("#e-rdp-password")?.value).toBe("");
+    expect(root.querySelector<HTMLElement>("#e-rdp-password-hint")?.hidden).toBe(false);
+    expect(JSON.stringify(data)).not.toContain("rdp_password");
+
+    submit(root);
+    await until(() => expect(api.saveBottle).toHaveBeenCalledTimes(1));
+    const args = (api.saveBottle as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as SaveBottleArgsWire;
+    expect(args.save_rdp_credentials).toBe(true);
+    expect(args.rdp_password).toBe("");
+  });
+
+  it("RDP: снятый флажок запрашивает удаление сохранённых данных", async () => {
+    const data: BottleEditorDataWire = {
+      ...EDITOR_DATA,
+      has_rdp_credentials: true,
+      rdp_username: "DOMAIN\\ivan.petrov",
+    };
+    const { root, api } = await boot(
+      { id: "office-a", state: "stopped" },
+      { getBottle: vi.fn(async () => data) },
+    );
+    root.querySelector<HTMLInputElement>("#e-save-rdp-creds")?.click();
+    submit(root);
+    await until(() => expect(api.saveBottle).toHaveBeenCalledTimes(1));
+    const args = (api.saveBottle as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as SaveBottleArgsWire;
+    expect(args.save_rdp_credentials).toBe(false);
+    expect(args.rdp_username).toBeUndefined();
+    expect(args.rdp_password).toBeUndefined();
+  });
+
+  it("legacy host-бутылка: поля клиента доступны без переключателя типа", async () => {
     const hostData: BottleEditorDataWire = {
       profile: {
         id: "legacy-ac",
@@ -411,7 +528,10 @@ describe("форма редактирования", () => {
         expose: { socks5: 0, forwards: [], dns: null, launch: null },
       },
       has_credentials: false,
+      vpn_username: null,
       has_config: false,
+      has_rdp_credentials: false,
+      rdp_username: null,
       config_text: null,
     };
     const { root } = await boot(
@@ -419,6 +539,9 @@ describe("форма редактирования", () => {
       { getBottle: vi.fn(async () => hostData) },
     );
     expect(root.querySelector<HTMLElement>("#e-section-host")?.hidden).toBe(false);
+    expect(root.querySelector<HTMLElement>("#e-section-host legend")?.textContent).toContain("Legacy");
+    expect(root.querySelector<HTMLElement>("#e-section-host")?.textContent).toContain("Создание host-бутылок отключено");
+    expect(root.querySelector('[data-kind="host"]')).toBeNull();
     expect(root.querySelector<HTMLElement>("#e-section-env")?.hidden).toBe(true);
     expect(root.querySelector<HTMLInputElement>("#e-vpn")?.value).toBe(
       "C:\\vpn\\anyconnect.exe",

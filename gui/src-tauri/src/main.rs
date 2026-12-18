@@ -13,6 +13,7 @@ mod daemon;
 mod daemon_client;
 mod db;
 mod gui_log;
+mod rdp;
 mod tray;
 
 use daemon::DaemonHandle;
@@ -370,12 +371,18 @@ fn rdp_address(port: u16) -> Result<String, String> {
 
 /// Открывает штатный MSTSC на актуальном пробросе, выбранном в живой строке GUI.
 #[tauri::command]
-fn launch_rdp(log: tauri::State<'_, gui_log::GuiLog>, id: &str, port: u16) -> Result<(), String> {
+fn launch_rdp(
+    vault: tauri::State<'_, VaultState>,
+    log: tauri::State<'_, gui_log::GuiLog>,
+    id: &str,
+    port: u16,
+) -> Result<(), String> {
     let address = rdp_address(port)?;
-    std::process::Command::new("mstsc.exe")
-        .arg(format!("/v:{address}"))
-        .spawn()
-        .map_err(|e| format!("не удалось запустить RDP-клиент Windows: {e}"))?;
+    let credentials = unlocked_vault(&vault)?
+        .as_ref()
+        .expect("проверено выше")
+        .get_rdp_credentials(id)?;
+    rdp::launch(&address, credentials)?;
     let mut ctx = serde_json::Map::new();
     ctx.insert("id".to_string(), id.into());
     ctx.insert("port".to_string(), port.into());
@@ -481,6 +488,10 @@ struct BottleEditorData {
     has_config: bool,
     /// Сам текст для универсального конструктора конфигурации.
     config_text: Option<String>,
+    /// Есть ли отдельные RDP-креды. Пароли в редактор не возвращаются.
+    vpn_username: Option<String>,
+    has_rdp_credentials: bool,
+    rdp_username: Option<String>,
 }
 
 /// Аргументы `save_bottle` из формы редактора (JS шлёт camelCase,
@@ -500,7 +511,7 @@ struct SaveBottleArgs {
     config_path: Option<String>,
     /// Текст из универсального конструктора; `None` при edit — прежний из БД.
     config_text: Option<String>,
-    // host:
+    // host (legacy, только уже существующие профили):
     client: Option<String>,
     args: Option<String>,
     endpoints: Option<Vec<String>>,
@@ -515,6 +526,54 @@ struct SaveBottleArgs {
     save_credentials: bool,
     username: Option<String>,
     password: Option<String>,
+    // Отдельные креды Windows RDP; демону не передаются.
+    #[serde(default)]
+    save_rdp_credentials: bool,
+    rdp_username: Option<String>,
+    rdp_password: Option<String>,
+}
+
+/// Превращает значения формы в атомарную мутацию RDP-секрета. Пустой пароль
+/// сохраняет прежний, но для новой записи не принимается.
+fn make_rdp_credentials_update(
+    save: bool,
+    username: Option<String>,
+    entered_password: Option<String>,
+    existing: Option<&(String, String)>,
+) -> Result<db::bottles::RdpCredentialsUpdate, String> {
+    use db::bottles::RdpCredentialsUpdate;
+    if !save {
+        return Ok(RdpCredentialsUpdate::Delete);
+    }
+    let username = username.unwrap_or_default();
+    let username = username.trim();
+    if username.is_empty() {
+        return Err("укажите логин RDP для автоматического подключения".to_string());
+    }
+    let entered = entered_password.unwrap_or_default();
+    let password = if entered.is_empty() {
+        existing
+            .map(|(_, password)| password.clone())
+            .ok_or_else(|| "укажите пароль RDP для автоматического подключения".to_string())?
+    } else {
+        entered
+    };
+    Ok(RdpCredentialsUpdate::Set {
+        username: username.to_string(),
+        password,
+    })
+}
+
+fn rdp_credentials_update(
+    args: &SaveBottleArgs,
+    existing: Option<&(String, String)>,
+) -> Result<db::bottles::RdpCredentialsUpdate, String> {
+    make_rdp_credentials_update(
+        args.save_rdp_credentials,
+        args.rdp_username.clone(),
+        args.rdp_password.clone(),
+        existing,
+    )
 }
 
 /// Собирает `FullProfile` из аргументов формы: валидация id, чтение
@@ -653,7 +712,9 @@ fn build_full_profile(
             password: args.password.clone().unwrap_or_default(),
         })
     } else {
-        None
+        // БД и так сохраняет креды при None. Возвращаем их и в payload демону:
+        // иначе обычная правка конфига оставляла БД с паролем, а память демона — без.
+        existing.and_then(|full| full.credentials.clone())
     };
     Ok(bottle_core::ipc::FullProfile {
         profile: bottle_core::profile::BottleProfile {
@@ -686,13 +747,102 @@ fn get_bottle(
     id: &str,
 ) -> Result<Option<BottleEditorData>, String> {
     let guard = unlocked_vault(&vault)?;
-    let full = guard.as_ref().expect("проверено выше").get_full(id)?;
+    let vault = guard.as_ref().expect("проверено выше");
+    let full = vault.get_full(id)?;
+    let rdp = vault.get_rdp_credentials(id)?;
     Ok(full.map(|full| BottleEditorData {
+        vpn_username: full
+            .credentials
+            .as_ref()
+            .map(|creds| creds.username.clone()),
         has_credentials: full.credentials.is_some(),
         has_config: full.config_text.is_some(),
         config_text: full.config_text,
         profile: full.profile,
+        has_rdp_credentials: rdp.is_some(),
+        rdp_username: rdp.map(|(username, _)| username),
     }))
+}
+
+/// Одна операция для общей формы доступов: VPN и RDP сохраняются атомарно.
+#[derive(Debug, Clone, serde::Deserialize)]
+struct UpdateBottleCredentialsArgs {
+    save_vpn_credentials: bool,
+    vpn_username: String,
+    vpn_password: String,
+    save_rdp_credentials: bool,
+    rdp_username: String,
+    rdp_password: String,
+}
+
+/// Применяет введённые доступы к профилю. Пустой VPN-пароль сохраняет прежний;
+/// для нового секрета допустим пустой пароль (как в двухшаговом редакторе).
+fn apply_bottle_credentials_update(
+    full: &mut bottle_core::ipc::FullProfile,
+    args: &UpdateBottleCredentialsArgs,
+    existing_rdp: Option<&(String, String)>,
+) -> Result<db::bottles::RdpCredentialsUpdate, String> {
+    if args.save_vpn_credentials {
+        let username = args.vpn_username.trim();
+        if username.is_empty() {
+            return Err("укажите логин VPN".to_string());
+        }
+        let password = if args.vpn_password.is_empty() {
+            full.credentials
+                .as_ref()
+                .map(|creds| creds.password.clone())
+                .unwrap_or_default()
+        } else {
+            args.vpn_password.clone()
+        };
+        full.credentials = Some(bottle_core::ipc::VpnCredentials {
+            username: username.to_string(),
+            password,
+        });
+    } else {
+        full.credentials = None;
+    }
+    make_rdp_credentials_update(
+        args.save_rdp_credentials,
+        Some(args.rdp_username.clone()),
+        Some(args.rdp_password.clone()),
+        existing_rdp,
+    )
+}
+
+#[tauri::command]
+async fn update_bottle_credentials(
+    daemon: tauri::State<'_, DaemonHandle>,
+    vault: tauri::State<'_, VaultState>,
+    log: tauri::State<'_, gui_log::GuiLog>,
+    id: &str,
+    args: UpdateBottleCredentialsArgs,
+) -> Result<(), String> {
+    let (mut full, existing_rdp) = {
+        let guard = unlocked_vault(&vault)?;
+        let vault = guard.as_ref().expect("проверено выше");
+        let full = vault
+            .get_full(id)?
+            .ok_or_else(|| format!("бутылка не найдена: {id}"))?;
+        (full, vault.get_rdp_credentials(id)?)
+    };
+    let rdp_update = apply_bottle_credentials_update(&mut full, &args, existing_rdp.as_ref())?;
+    unlocked_vault(&vault)?
+        .as_ref()
+        .expect("проверено выше")
+        .store_bottle(&full, true, rdp_update)?;
+
+    let mut ctx = serde_json::Map::new();
+    ctx.insert("id".to_string(), id.into());
+    let _ = log.emit("bottle.credentials_updated", ctx);
+    let _ = control_request(
+        &daemon.token(),
+        bottle_core::ipc::GuiRequest::UpsertProfile {
+            profile: Box::new(full),
+        },
+    )
+    .await;
+    Ok(())
 }
 
 /// «Создать»/«Сохранить» редактора: профиль в БД одной транзакцией,
@@ -706,9 +856,13 @@ async fn save_bottle(
     log: tauri::State<'_, gui_log::GuiLog>,
     args: SaveBottleArgs,
 ) -> Result<(), String> {
-    let existing = {
+    let (existing, existing_rdp) = {
         let guard = unlocked_vault(&vault)?;
-        guard.as_ref().expect("проверено выше").get_full(&args.id)?
+        let vault = guard.as_ref().expect("проверено выше");
+        (
+            vault.get_full(&args.id)?,
+            vault.get_rdp_credentials(&args.id)?,
+        )
     };
     if args.is_edit && existing.is_none() {
         return Err(format!("бутылка не найдена: {}", args.id));
@@ -717,14 +871,13 @@ async fn save_bottle(
         std::fs::read_to_string(path)
             .map_err(|error| format!("не удалось прочитать файл конфигурации «{path}»: {error}"))
     })?;
+    let rdp_update = rdp_credentials_update(&args, existing_rdp.as_ref())?;
     {
         let guard = unlocked_vault(&vault)?;
-        let vault = guard.as_ref().expect("проверено выше");
-        if args.is_edit {
-            vault.update_bottle(&full)?;
-        } else {
-            vault.create_bottle(&full)?;
-        }
+        guard
+            .as_ref()
+            .expect("проверено выше")
+            .store_bottle(&full, args.is_edit, rdp_update)?;
     }
     let mut ctx = serde_json::Map::new();
     ctx.insert("id".to_string(), full.profile.id.clone().into());
@@ -752,6 +905,86 @@ async fn save_bottle(
         }),
     );
     Ok(())
+}
+
+/// Экспорт всех бутылок в переносимый JSON без логинов, паролей и PIN.
+#[tauri::command]
+fn export_profiles(vault: tauri::State<'_, VaultState>, path: &str) -> Result<usize, String> {
+    if path.trim().is_empty() {
+        return Err("укажите файл для экспорта".to_string());
+    }
+    unlocked_vault(&vault)?
+        .as_ref()
+        .expect("проверено выше")
+        .export_profiles(std::path::Path::new(path))
+}
+
+/// Импорт JSON. Первый вызов с конфликтами только возвращает их список;
+/// повтор с `overwrite=true` атомарно обновляет профили, сохраняя локальные
+/// VPN/RDP-секреты. Демону отправляется полная свежая синхронизация.
+#[tauri::command]
+async fn import_profiles(
+    app: tauri::AppHandle,
+    daemon: tauri::State<'_, DaemonHandle>,
+    vault: tauri::State<'_, VaultState>,
+    path: &str,
+    overwrite: bool,
+) -> Result<db::transfer::ImportOutcome, String> {
+    let outcome = unlocked_vault(&vault)?
+        .as_ref()
+        .expect("проверено выше")
+        .import_profiles(std::path::Path::new(path), overwrite)?;
+    if !outcome.requires_confirmation {
+        let profiles = unlocked_vault(&vault)?
+            .as_ref()
+            .expect("проверено выше")
+            .all_full()?;
+        if let Some(client) = daemon_client::DaemonClient::new() {
+            if let Ok(()) = client.connect(&daemon.token()).await {
+                let _ = client.sync_all(profiles).await;
+            }
+        }
+        use tauri::Emitter as _;
+        let _ = app.emit(
+            "bottles-changed",
+            serde_json::json!({ "action": "imported", "id": "" }),
+        );
+    }
+    Ok(outcome)
+}
+
+/// Импорт VPN-конфига или JSON-профиля в конкретную строку. Предпросмотр без
+/// `overwrite` ничего не меняет; подтверждённый импорт синхронизирует демона.
+#[tauri::command]
+async fn import_bottle(
+    app: tauri::AppHandle,
+    daemon: tauri::State<'_, DaemonHandle>,
+    vault: tauri::State<'_, VaultState>,
+    id: &str,
+    path: &str,
+    overwrite: bool,
+) -> Result<db::transfer::BottleImportOutcome, String> {
+    let outcome = unlocked_vault(&vault)?
+        .as_ref()
+        .expect("проверено выше")
+        .import_bottle(id, std::path::Path::new(path), overwrite)?;
+    if !outcome.requires_confirmation {
+        let profiles = unlocked_vault(&vault)?
+            .as_ref()
+            .expect("проверено выше")
+            .all_full()?;
+        if let Some(client) = daemon_client::DaemonClient::new() {
+            if let Ok(()) = client.connect(&daemon.token()).await {
+                let _ = client.sync_all(profiles).await;
+            }
+        }
+        use tauri::Emitter as _;
+        let _ = app.emit(
+            "bottles-changed",
+            serde_json::json!({ "action": "imported", "id": id }),
+        );
+    }
+    Ok(outcome)
 }
 
 /// Удаление из окна редактирования (поднятую бутылку фронт не даёт
@@ -1001,9 +1234,13 @@ fn main() {
             stop_daemon,
             daemon_stats,
             update_credentials,
+            update_bottle_credentials,
             editor_context,
             get_bottle,
             save_bottle,
+            export_profiles,
+            import_profiles,
+            import_bottle,
             delete_bottle,
             open_editor,
             change_password,
@@ -1118,6 +1355,9 @@ mod tests {
             save_credentials: false,
             username: None,
             password: None,
+            save_rdp_credentials: false,
+            rdp_username: None,
+            rdp_password: None,
         }
     }
 
@@ -1193,8 +1433,12 @@ mod tests {
     /// (пользователь не перевыбирал файл).
     #[test]
     fn build_env_edit_keeps_stored_config() {
-        let existing =
+        let mut existing =
             build_full_profile(&args_env(), None, |_| Ok("OLD CONFIG".to_string())).unwrap();
+        existing.credentials = Some(bottle_core::ipc::VpnCredentials {
+            username: "saved-user".to_string(),
+            password: "saved-password".to_string(),
+        });
         let mut args = args_env();
         args.is_edit = true;
         args.config_path = None;
@@ -1212,6 +1456,7 @@ mod tests {
             }
         );
         assert_eq!(full.profile.name, "Переименованная");
+        assert_eq!(full.credentials.as_ref(), existing.credentials.as_ref());
     }
 
     /// host-create: клиент обязателен; конфиг не пишется (даже если
@@ -1268,6 +1513,122 @@ mod tests {
         let creds = full.credentials.expect("креды собраны");
         assert_eq!(creds.username, "vpn-user");
         assert_eq!(creds.password, "s3cret");
+    }
+
+    /// Пустой RDP-пароль оставляет прежний секрет, новый требует ввода;
+    /// снятый флажок превращается в удаление отдельной записи.
+    #[test]
+    fn rdp_credentials_update_preserves_replaces_and_deletes() {
+        use db::bottles::RdpCredentialsUpdate;
+        let existing = ("old-user".to_string(), "old-rdp-password".to_string());
+        let mut args = args_env();
+        args.save_rdp_credentials = true;
+        args.rdp_username = Some(" DOMAIN\\new-user ".to_string());
+        args.rdp_password = Some(String::new());
+        assert_eq!(
+            rdp_credentials_update(&args, Some(&existing)).unwrap(),
+            RdpCredentialsUpdate::Set {
+                username: "DOMAIN\\new-user".to_string(),
+                password: "old-rdp-password".to_string(),
+            }
+        );
+
+        let error = rdp_credentials_update(&args, None).unwrap_err();
+        assert!(error.contains("пароль RDP"), "{error}");
+        args.rdp_password = Some("new-rdp-password".to_string());
+        assert_eq!(
+            rdp_credentials_update(&args, None).unwrap(),
+            RdpCredentialsUpdate::Set {
+                username: "DOMAIN\\new-user".to_string(),
+                password: "new-rdp-password".to_string(),
+            }
+        );
+        args.save_rdp_credentials = false;
+        assert_eq!(
+            rdp_credentials_update(&args, Some(&existing)).unwrap(),
+            RdpCredentialsUpdate::Delete
+        );
+    }
+
+    #[test]
+    fn combined_credentials_update_preserves_passwords_and_replaces_logins() {
+        use db::bottles::RdpCredentialsUpdate;
+        let mut full = build_full_profile(&args_env(), None, |_| Ok("config".to_string())).unwrap();
+        full.credentials = Some(bottle_core::ipc::VpnCredentials {
+            username: "old-vpn-user".to_string(),
+            password: "old-vpn-password".to_string(),
+        });
+        let existing_rdp = ("old-rdp-user".to_string(), "old-rdp-password".to_string());
+        let args = UpdateBottleCredentialsArgs {
+            save_vpn_credentials: true,
+            vpn_username: " new-vpn-user ".to_string(),
+            vpn_password: String::new(),
+            save_rdp_credentials: true,
+            rdp_username: " DOMAIN\\new-rdp-user ".to_string(),
+            rdp_password: String::new(),
+        };
+        let update =
+            apply_bottle_credentials_update(&mut full, &args, Some(&existing_rdp)).unwrap();
+        let vpn = full.credentials.expect("VPN-доступ сохранён");
+        assert_eq!(vpn.username, "new-vpn-user");
+        assert_eq!(vpn.password, "old-vpn-password");
+        assert_eq!(
+            update,
+            RdpCredentialsUpdate::Set {
+                username: "DOMAIN\\new-rdp-user".to_string(),
+                password: "old-rdp-password".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn combined_credentials_update_can_delete_both_secrets() {
+        use db::bottles::RdpCredentialsUpdate;
+        let mut full = build_full_profile(&args_env(), None, |_| Ok("config".to_string())).unwrap();
+        full.credentials = Some(bottle_core::ipc::VpnCredentials {
+            username: "vpn-user".to_string(),
+            password: "vpn-password".to_string(),
+        });
+        let existing_rdp = ("rdp-user".to_string(), "rdp-password".to_string());
+        let args = UpdateBottleCredentialsArgs {
+            save_vpn_credentials: false,
+            vpn_username: String::new(),
+            vpn_password: String::new(),
+            save_rdp_credentials: false,
+            rdp_username: String::new(),
+            rdp_password: String::new(),
+        };
+        assert_eq!(
+            apply_bottle_credentials_update(&mut full, &args, Some(&existing_rdp)).unwrap(),
+            RdpCredentialsUpdate::Delete
+        );
+        assert!(full.credentials.is_none());
+    }
+
+    #[test]
+    fn editor_data_returns_usernames_but_neither_password() {
+        let mut full = build_full_profile(&args_env(), None, |_| Ok("config".to_string())).unwrap();
+        full.credentials = Some(bottle_core::ipc::VpnCredentials {
+            username: "visible-vpn-user".to_string(),
+            password: "never-return-vpn-password".to_string(),
+        });
+        let data = BottleEditorData {
+            vpn_username: full
+                .credentials
+                .as_ref()
+                .map(|creds| creds.username.clone()),
+            has_credentials: full.credentials.is_some(),
+            has_config: full.config_text.is_some(),
+            config_text: full.config_text,
+            profile: full.profile,
+            has_rdp_credentials: true,
+            rdp_username: Some("visible-rdp-user".to_string()),
+        };
+        let json = serde_json::to_string(&data).unwrap();
+        assert!(json.contains("visible-vpn-user"));
+        assert!(json.contains("visible-rdp-user"));
+        assert!(!json.contains("never-return-vpn-password"));
+        assert!(!json.contains("never-return-rdp-password"));
     }
 
     /// Невалидный id — ошибка до чтения файла (дешёвая проверка).

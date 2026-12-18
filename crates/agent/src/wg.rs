@@ -307,7 +307,13 @@ pub async fn tunnel_up_wg(h: &mut NetnsHandle, cfg: ParsedWg) -> Result<(), Agen
 pub fn tunnel_down(h: &mut NetnsHandle) {
     if let Some(mut child) = h.tunnel_child.take() {
         if let Err(error) = child.kill() {
-            tracing::warn!(ns = %h.ns_name, %error, "не удалось остановить wireguard-go");
+            tracing::warn!(ns = %h.ns_name, %error, "не удалось остановить процесс туннеля");
+        }
+        let _ = child.wait();
+    }
+    if let Some(mut child) = h.helper_child.take() {
+        if let Err(error) = child.kill() {
+            tracing::warn!(ns = %h.ns_name, %error, "не удалось остановить службу коннектора");
         }
         let _ = child.wait();
     }

@@ -7,7 +7,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
-import { ask } from "@tauri-apps/plugin-dialog";
+import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import {
   activeBottleIds,
@@ -16,6 +16,7 @@ import {
   mountApp,
   performBottleAction,
   setDaemonApi,
+  setProfileTransferHost,
   setRevealInDir,
   setRowsNotifier,
 } from "./app";
@@ -55,6 +56,50 @@ setDaemonApi({
 
 setRevealInDir(async (path) => {
   await revealItemInDir(path);
+});
+
+setProfileTransferHost({
+  pickExport: () => save({
+    title: "Экспорт профилей Погребка",
+    defaultPath: "pogrebok-profiles.json",
+    filters: [{ name: "Перенос профилей Погребка", extensions: ["json"] }],
+  }),
+  pickImport: async () => {
+    const selected = await open({
+      title: "Импорт профилей Погребка",
+      multiple: false,
+      directory: false,
+      filters: [{ name: "Перенос профилей Погребка", extensions: ["json"] }],
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+  pickBottleImport: async () => {
+    const selected = await open({
+      title: "Импорт в бутылку",
+      multiple: false,
+      directory: false,
+      filters: [
+        {
+          name: "VPN-конфиг или профиль Погребка",
+          extensions: ["json", "ovpn", "conf", "ini", "txt", "config"],
+        },
+        { name: "Все файлы", extensions: ["*"] },
+      ],
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+  confirmBottleImport: (message) => ask(message, {
+    title: "Импорт в бутылку",
+    kind: "warning",
+    okLabel: "Импортировать",
+    cancelLabel: "Отмена",
+  }),
+  confirmImport: (message) => ask(message, {
+    title: "Импорт профилей Погребка",
+    kind: "warning",
+    okLabel: "Обновить",
+    cancelLabel: "Отмена",
+  }),
 });
 
 // Мост GUI→Rust-команды 0.3 (Task 15/16): список из БД, управление

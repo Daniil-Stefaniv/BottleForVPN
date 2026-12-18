@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use bottle_core::profile::{
     is_bare_auth_user_pass_line, openvpn_config_needs_auth, TunnelProtocol,
 };
-use bottle_core::protocol::{err, AgentReply, BottleStatusInfo, UpArgs};
+use bottle_core::protocol::{err, AgentReply, BottleStatusInfo, ForwardPort, UpArgs};
 
 use crate::error::AgentError;
 use crate::netns::{
@@ -200,15 +200,24 @@ impl Bottles {
     }
 
     /// Статус бутылок: одна (`Some`) или все (`None`); вывод
-    /// детерминирован (сортировка по id).
+    /// детерминирован (сортировка по id). Завершившийся туннель больше
+    /// не выдаётся за работающий: health-цикл демона перезапустит бутылку.
     pub fn status(&self, id: Option<&str>) -> Vec<BottleStatusInfo> {
         let mut bottles: Vec<BottleStatusInfo> = lock(&self.inner)
-            .iter()
+            .iter_mut()
             .filter(|(bottle_id, _)| id.is_none_or(|wanted| bottle_id.as_str() == wanted))
-            .map(|(bottle_id, _)| BottleStatusInfo {
-                id: bottle_id.clone(),
-                state: "up".to_string(),
-                detail: None,
+            .map(|(bottle_id, live)| {
+                let tunnel_dead = live.handle.tunnel_child.as_mut().is_some_and(|child| {
+                    child
+                        .try_wait()
+                        .map(|status| status.is_some())
+                        .unwrap_or(true)
+                });
+                BottleStatusInfo {
+                    id: bottle_id.clone(),
+                    state: if tunnel_dead { "down" } else { "up" }.to_string(),
+                    detail: tunnel_dead.then(|| "процесс туннеля завершился".to_string()),
+                }
             })
             .collect();
         bottles.sort_by(|a, b| a.id.cmp(&b.id));
@@ -239,7 +248,11 @@ impl Bottles {
         }
 
         let mut handle = netns_up(&slot, &args.id, &args.forwards, args.socks5_port).await?;
-        match launch_tunnel(&mut handle, args).await {
+        let result = match launch_tunnel(&mut handle, args).await {
+            Ok(()) => validate_forward_dns(&handle, &args.forwards),
+            Err(error) => Err(error),
+        };
+        match result {
             Ok(()) => self.commit_to_registry(handle, &args.id, args.instance),
             Err(error) => {
                 tracing::warn!(id = %args.id, %error, "провижининг не удался, разбираю бутылку");
@@ -298,6 +311,28 @@ impl Default for Bottles {
     }
 }
 
+/// Проверяет DNS-цели пробросов ПОСЛЕ подъёма VPN: корпоративный DNS может
+/// стать доступным только теперь. IP-адреса пропускаются. Без этой проверки
+/// GUI показывал up, а RDP лишь молча получал закрытое соединение.
+fn validate_forward_dns(handle: &NetnsHandle, forwards: &[ForwardPort]) -> Result<(), AgentError> {
+    for forward in forwards {
+        let Some((raw_host, _)) = forward.target.rsplit_once(':') else {
+            continue; // Формат уже проверен валидатором профиля.
+        };
+        let host = raw_host.trim_start_matches('[').trim_end_matches(']');
+        if host.parse::<std::net::IpAddr>().is_ok() {
+            continue;
+        }
+        run_in_ns(&handle.ns_name, &["timeout", "8", "getent", "hosts", host]).map_err(|_| {
+            AgentError::TunnelFailed(format!(
+                "DNS-имя «{host}» из TCP-проброса не разрешается внутри бутылки. \
+                 Укажите корпоративный DNS в настройках бутылки или замените цель на IP-адрес"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 /// Поднимает туннель бутылки по протоколу из аргументов и пишет
 /// конфиг + pid-файлы в tmpfs `/run/bottles/<id>/`.
 async fn launch_tunnel(handle: &mut NetnsHandle, args: &UpArgs) -> Result<(), AgentError> {
@@ -316,6 +351,7 @@ async fn launch_tunnel(handle: &mut NetnsHandle, args: &UpArgs) -> Result<(), Ag
         TunnelProtocol::OpenVpn => {
             let config_path = run_dir.join("openvpn.conf");
             let config = prepare_openvpn_config(args, &run_dir)?;
+            let config = pin_openvpn_remotes(&config);
             write_secret_file(&config_path, &config)?;
             openvpn_up(handle, &config_path).await?;
         }
@@ -332,6 +368,100 @@ async fn launch_tunnel(handle: &mut NetnsHandle, args: &UpArgs) -> Result<(), Ag
         write_pid_file(&run_dir.join("pid-tunnel"), child.id())?;
     }
     Ok(())
+}
+
+/// Предварительно разрешает hostname в директивах OpenVPN `remote` через
+/// default namespace аплаенса и подставляет IPv4 во временный рабочий конфиг.
+///
+/// DNS, заданный бутылке, может быть внутренним сервером за VPN. Он нужен
+/// ресурсам после подключения, но не может разрешить адрес самого шлюза до
+/// создания туннеля. Исходный профиль не меняется; при следующем старте имя
+/// разрешается заново. Неразрешённые имена и уже числовые адреса сохраняются —
+/// OpenVPN оставляет собственную диагностику и поведение reconnect.
+fn pin_openvpn_remotes(config: &str) -> String {
+    pin_openvpn_remotes_using(config, resolve_openvpn_remote)
+}
+
+/// Тестовый шов production-кэша DNS: системный resolver заменён замыканием.
+fn pin_openvpn_remotes_using(
+    config: &str,
+    mut resolve: impl FnMut(&str) -> Option<std::net::Ipv4Addr>,
+) -> String {
+    let mut cache = HashMap::<String, Option<std::net::Ipv4Addr>>::new();
+    pin_openvpn_remotes_with(config, |host| {
+        if let Some(cached) = cache.get(host) {
+            return *cached;
+        }
+        let resolved = resolve(host);
+        cache.insert(host.to_string(), resolved);
+        resolved
+    })
+}
+
+/// Тестовый шов для [`pin_openvpn_remotes`]: DNS заменён замыканием.
+fn pin_openvpn_remotes_with(
+    config: &str,
+    mut resolve: impl FnMut(&str) -> Option<std::net::Ipv4Addr>,
+) -> String {
+    let mut out = String::with_capacity(config.len());
+    for line in config.split_inclusive('\n') {
+        let Some((start, end)) = openvpn_remote_host_span(line) else {
+            out.push_str(line);
+            continue;
+        };
+        let host = &line[start..end];
+        if host.parse::<std::net::IpAddr>().is_ok() {
+            out.push_str(line);
+            continue;
+        }
+        match resolve(host) {
+            Some(ip) => {
+                out.push_str(&line[..start]);
+                out.push_str(&ip.to_string());
+                out.push_str(&line[end..]);
+            }
+            None => out.push_str(line),
+        }
+    }
+    out
+}
+
+/// Разрешает hostname именно в default namespace, а не внутри бутылки.
+fn resolve_openvpn_remote(host: &str) -> Option<std::net::Ipv4Addr> {
+    let output = run_cmd("getent", &["hosts", host]).ok()?;
+    output
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .find_map(|address| address.parse().ok())
+}
+
+/// Диапазон второго аргумента `remote` с сохранением пробелов, порта,
+/// протокола, inline-комментария и перевода строки.
+fn openvpn_remote_host_span(line: &str) -> Option<(usize, usize)> {
+    let mut tokens = Vec::new();
+    let mut start = None;
+    for (index, ch) in line.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(token_start) = start.take() {
+                tokens.push((token_start, index));
+                if tokens.len() == 2 {
+                    break;
+                }
+            }
+        } else if start.is_none() {
+            start = Some(index);
+        }
+    }
+    if tokens.len() < 2 {
+        if let Some(token_start) = start.take() {
+            tokens.push((token_start, line.len()));
+        }
+    }
+    if tokens.len() < 2 || !line[tokens[0].0..tokens[0].1].eq_ignore_ascii_case("remote") {
+        return None;
+    }
+    let host = tokens[1];
+    (!line[host.0..host.1].starts_with('#')).then_some(host)
 }
 
 /// Готовит конфиг OpenVPN к записи в `run_dir`: находит голый
@@ -502,7 +632,7 @@ fn kill_pidfile_orphans() {
         return; // пустое состояние — норма
     };
     for entry in entries.flatten() {
-        for pid_file in ["pid-relay", "pid-tunnel"] {
+        for pid_file in ["pid-relay", "pid-tunnel", "pid-helper"] {
             let path = entry.path().join(pid_file);
             let Ok(text) = fs::read_to_string(&path) else {
                 continue;
@@ -713,7 +843,7 @@ pub(crate) fn write_secret_file(path: &Path, content: &str) -> Result<(), AgentE
 }
 
 /// Пишет pid-файл процесса бутылки.
-fn write_pid_file(path: &Path, pid: u32) -> Result<(), AgentError> {
+pub(crate) fn write_pid_file(path: &Path, pid: u32) -> Result<(), AgentError> {
     fs::write(path, format!("{pid}\n"))?;
     set_mode(path, 0o600)
 }
@@ -750,6 +880,7 @@ fn dummy_handle(id: &str) -> NetnsHandle {
             .spawn()
             .expect("запустить процесс-заглушку"),
         tunnel_child: None,
+        helper_child: None,
         bridge_tasks: tokio::task::JoinSet::new(),
     }
 }
@@ -823,6 +954,61 @@ mod tests {
         let reply = map_agent_error(AgentError::Io(io::Error::other("отказано в доступе")));
         assert_eq!(reply.code(), err::BAD_REQUEST);
         assert!(reply.message().contains("отказано в доступе"));
+    }
+
+    // ---------------------------------------------------------------
+    // pin_openvpn_remotes: DNS шлюза до входа в namespace бутылки.
+    // ---------------------------------------------------------------
+
+    #[test]
+    fn openvpn_remote_is_resolved_before_entering_private_dns_namespace() {
+        let config = "client\n  remote vpn.example.test 1194 udp4 # gateway\nkeepalive 10 60\n";
+        let mut requested = Vec::new();
+
+        let out = pin_openvpn_remotes_with(config, |host| {
+            requested.push(host.to_string());
+            Some(std::net::Ipv4Addr::new(192, 0, 2, 44))
+        });
+
+        assert_eq!(requested, ["vpn.example.test"]);
+        assert_eq!(
+            out,
+            "client\n  remote 192.0.2.44 1194 udp4 # gateway\nkeepalive 10 60\n"
+        );
+    }
+
+    #[test]
+    fn openvpn_remote_resolution_preserves_numeric_and_unresolved_gateways() {
+        let config = concat!(
+            "remote 198.51.100.8 1194\n",
+            "remote unresolved.example.test 443 tcp\n",
+            "route remote_host 255.255.255.255\n"
+        );
+
+        let out = pin_openvpn_remotes_with(config, |_| None);
+
+        assert_eq!(
+            out, config,
+            "при неудаче OpenVPN сохраняет исходную диагностику"
+        );
+    }
+
+    #[test]
+    fn openvpn_remote_resolution_caches_repeated_hostnames() {
+        let config = "remote vpn.example.test 1194\nremote vpn.example.test 443\n";
+        let mut calls = 0;
+
+        let out = pin_openvpn_remotes_using(config, |host| {
+            assert_eq!(host, "vpn.example.test");
+            calls += 1;
+            Some(std::net::Ipv4Addr::new(192, 0, 2, 44))
+        });
+
+        assert_eq!(
+            calls, 1,
+            "одинаковый hostname разрешается один раз за старт"
+        );
+        assert_eq!(out, "remote 192.0.2.44 1194\nremote 192.0.2.44 443\n");
     }
 
     // ---------------------------------------------------------------
@@ -1090,6 +1276,36 @@ mod tests {
         let bottles = Bottles::new();
         assert_eq!(bottles.status(None), vec![]);
         assert_eq!(bottles.status(Some("any")), vec![]);
+    }
+
+    #[test]
+    fn status_reports_exited_tunnel_as_down() {
+        let bottles = Bottles::new();
+        let mut handle = dummy_handle("office-a");
+        #[cfg(windows)]
+        let mut tunnel = Command::new("cmd")
+            .args(["/d", "/c", "exit 0"])
+            .spawn()
+            .unwrap();
+        #[cfg(not(windows))]
+        let mut tunnel = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+        tunnel.wait().unwrap();
+        handle.tunnel_child = Some(tunnel);
+        lock(&bottles.inner).insert(
+            "office-a".to_string(),
+            LiveBottle {
+                handle,
+                instance: 7,
+            },
+        );
+
+        let status = bottles.status(Some("office-a"));
+        assert_eq!(status.len(), 1);
+        assert_eq!(status[0].state, "down");
+        assert_eq!(
+            status[0].detail.as_deref(),
+            Some("процесс туннеля завершился")
+        );
     }
 
     #[test]

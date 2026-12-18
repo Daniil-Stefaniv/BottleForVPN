@@ -34,7 +34,7 @@ const DEMO_PASSWORD = "demo";
 /** In-memory «meta» демо-хранилища (ui.* настройки окна). */
 const DEMO_SETTINGS = new Map<string, string>();
 
-/** Профили демо-«БД»: два env (WireGuard/OpenVPN) и host-клиент. */
+/** Профили демо-«БД»: два env (WireGuard/OpenVPN) и legacy host-клиент. */
 const PROFILES: BottleListRowWire[] = [
   {
     id: "office-a",
@@ -115,7 +115,10 @@ const DEMO_EDITOR = new Map<string, BottleEditorDataWire>([
         },
       },
       has_credentials: false,
+      vpn_username: null,
       has_config: true,
+      has_rdp_credentials: true,
+      rdp_username: "DEMO\\ivan.petrov",
       config_text: "[Interface]\nAddress = 10.20.30.2/32\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n\n[Peer]\nPublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\nEndpoint = vpn.example.com:51820\nAllowedIPs = 10.20.30.0/24\n",
     },
   ],
@@ -130,7 +133,10 @@ const DEMO_EDITOR = new Map<string, BottleEditorDataWire>([
         expose: { socks5: 0, forwards: [], dns: null, launch: null },
       },
       has_credentials: true,
+      vpn_username: "demo-vpn-user",
       has_config: true,
+      has_rdp_credentials: false,
+      rdp_username: null,
       config_text: "client\ndev tun\nproto udp\nremote vpn-b.example.com 1194\nauth-user-pass\n",
     },
   ],
@@ -145,7 +151,10 @@ const DEMO_EDITOR = new Map<string, BottleEditorDataWire>([
         expose: { socks5: 0, forwards: [], dns: null, launch: null },
       },
       has_credentials: false,
+      vpn_username: null,
       has_config: true,
+      has_rdp_credentials: false,
+      rdp_username: null,
       config_text: "client\ndev tun\nproto udp\nremote vpn-test.example.com 1194\n",
     },
   ],
@@ -163,7 +172,10 @@ const DEMO_EDITOR = new Map<string, BottleEditorDataWire>([
         expose: { socks5: 0, forwards: [], dns: null, launch: null },
       },
       has_credentials: false,
+      vpn_username: null,
       has_config: false,
+      has_rdp_credentials: false,
+      rdp_username: null,
       config_text: null,
     },
   ],
@@ -304,6 +316,18 @@ export function mountDemo(down: boolean, view?: string | null): void {
         data.has_credentials = true;
       }
     },
+    updateBottleCredentials: async (id, args) => {
+      const profile = PROFILES.find((row) => row.id === id);
+      const data = DEMO_EDITOR.get(id);
+      if (profile === undefined || data === undefined) {
+        throw new Error(`бутылка не найдена: ${id}`);
+      }
+      profile.has_credentials = args.save_vpn_credentials;
+      data.has_credentials = args.save_vpn_credentials;
+      data.vpn_username = args.save_vpn_credentials ? args.vpn_username : null;
+      data.has_rdp_credentials = args.save_rdp_credentials;
+      data.rdp_username = args.save_rdp_credentials ? args.rdp_username : null;
+    },
     logEvent: async () => {},
     guiLogRecent: async () => [
       {
@@ -415,7 +439,12 @@ export function mountDemo(down: boolean, view?: string | null): void {
           },
         },
         has_credentials: hasCreds,
+        vpn_username: args.save_credentials
+          ? (args.username ?? null)
+          : (DEMO_EDITOR.get(args.id)?.vpn_username ?? null),
         has_config: args.kind === "env",
+        has_rdp_credentials: args.save_rdp_credentials,
+        rdp_username: args.save_rdp_credentials ? (args.rdp_username ?? null) : null,
         config_text: args.kind === "env" ? (args.config_text ?? null) : null,
       });
       dispatchBottlesChanged({
@@ -423,6 +452,19 @@ export function mountDemo(down: boolean, view?: string | null): void {
         id: args.id,
       });
     },
+    exportProfiles: async () => PROFILES.length,
+    importProfiles: async () => ({
+      created: 0,
+      updated: 0,
+      requires_confirmation: false,
+      conflicts: [],
+    }),
+    importBottle: async () => ({
+      kind: "config",
+      updated: 1,
+      requires_confirmation: false,
+      description: "текстовый VPN-конфиг",
+    }),
     deleteBottle: async (id) => {
       const index = PROFILES.findIndex((row) => row.id === id);
       if (index === -1) {

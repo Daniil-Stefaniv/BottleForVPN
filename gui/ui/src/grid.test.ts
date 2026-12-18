@@ -28,6 +28,7 @@ function handlers(over: Partial<GridHandlers> = {}): GridHandlers {
   return {
     onAction: vi.fn(),
     onRdp: vi.fn(),
+    onImport: vi.fn(),
     onEdit: vi.fn(),
     onCreds: vi.fn(),
     ...over,
@@ -56,16 +57,22 @@ describe("renderBottleGrid", () => {
     expect(item.querySelector("[data-role=state]")!.textContent).toBe("—");
   });
 
-  it("«Логин и пароль» погашена у WireGuard с пояснением", () => {
+  it("«Логин и пароль» доступна у WireGuard для настройки RDP", () => {
     mount();
-    renderBottleGrid([row({ protocol: "wireguard" })], false, new Map(), handlers());
+    const onCreds = vi.fn();
+    renderBottleGrid(
+      [row({ protocol: "wireguard" })],
+      false,
+      new Map(),
+      handlers({ onCreds }),
+    );
     const creds = cell(document.querySelector(".grid-row")!, "creds");
-    expect(creds.classList.contains("off")).toBe(true);
-    expect(creds.disabled).toBe(true);
-    expect(creds.title).toContain("WireGuard");
+    expect(creds.disabled).toBe(false);
+    creds.click();
+    expect(onCreds).toHaveBeenCalledWith("office-a");
   });
 
-  it("«Логин и пароль» погашена у host-бутылки, работает у OpenVPN", () => {
+  it("«Логин и пароль» доступна у host и OpenVPN", () => {
     mount();
     const onCreds = vi.fn();
     renderBottleGrid(
@@ -77,14 +84,11 @@ describe("renderBottleGrid", () => {
       new Map(),
       handlers({ onCreds }),
     );
-    const [host, openvpn] = Array.from(
-      document.querySelectorAll<HTMLElement>(".grid-row"),
-    );
-    expect(cell(host, "creds").disabled).toBe(true);
-    expect(cell(host, "creds").title).toContain("host");
-    const openvpnCreds = cell(openvpn, "creds");
-    expect(openvpnCreds.disabled).toBe(false);
-    openvpnCreds.click();
+    const rows = Array.from(document.querySelectorAll<HTMLElement>(".grid-row"));
+    for (const item of rows) {
+      expect(cell(item, "creds").disabled).toBe(false);
+    }
+    cell(rows[1]!, "creds").click();
     expect(onCreds).toHaveBeenCalledWith("o");
   });
 
@@ -113,6 +117,24 @@ describe("renderBottleGrid", () => {
     renderBottleGrid([row({ state: "up" })], false, new Map(), handlers({ onAction }));
     cell(document.querySelector(".grid-row")!, "action").click();
     expect(onAction).toHaveBeenCalledWith("office-a", "stop");
+  });
+
+  it("построчный импорт вызывает onImport только для своей бутылки", () => {
+    mount();
+    const onImport = vi.fn();
+    renderBottleGrid(
+      [row({ id: "a" }), row({ id: "b" })],
+      false,
+      new Map(),
+      handlers({ onImport }),
+    );
+    const second = document.querySelector<HTMLElement>("[data-bottle-id=b]")!;
+    const button = cell(second, "import");
+    expect(button.textContent).toBe("Импорт");
+    expect(button.title).toContain("VPN-конфиг или JSON-профиль");
+    button.click();
+    expect(onImport).toHaveBeenCalledTimes(1);
+    expect(onImport).toHaveBeenCalledWith("b");
   });
 
   it("RDP отключён без работающей бутылки и TCP-проброса", () => {

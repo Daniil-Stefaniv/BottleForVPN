@@ -91,10 +91,11 @@ docker build -f "$ROOT_DIR/appliance/Dockerfile.ngate" -t "$IMAGE" \
 
 echo "==> smoke-проверка NGate образа"
 docker run --rm --platform "$PLATFORM" --entrypoint /bin/sh "$IMAGE" \
-    -c '/bin/bottle-agent --help >/dev/null \
+    -c '/bin/bottle-agent serve --help | grep -q -- "--control-port" \
         && cat /etc/bottle-appliance-version \
         && test -f /etc/wsl.conf \
         && test -x /opt/cprongate/ngateconsoleclient \
+        && ! ldd /opt/cprongate/ngateconsoleclient 2>&1 | grep -q "not found" \
         && env -i PATH=/bin:/usr/bin ip -Version >/dev/null \
         && env -i PATH=/bin:/usr/bin iptables --version | grep -q legacy \
         && echo SMOKE-OK'

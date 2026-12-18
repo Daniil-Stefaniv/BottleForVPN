@@ -18,6 +18,10 @@ export interface VpnFormValues {
   ngateCommonName: string;
   ngateSha1: string;
   ngatePin: string;
+  /** Публичный сертификат сервера NGate: DER/PEM-файл в base64. */
+  ngateTrustedRoot: string;
+  /** Дополнительные remote OpenVPN: форма редактирует первый, остальные сохраняет как есть. */
+  openVpnExtraRemotes: string;
   extra: string;
   /** Неизвестные директивы [Peer] при редактировании WireGuard. */
   wgPeerExtra: string;
@@ -60,6 +64,8 @@ export function defaultVpnFormValues(protocol: TunnelProtocol): VpnFormValues {
     ngateCommonName: "",
     ngateSha1: "",
     ngatePin: "",
+    ngateTrustedRoot: "",
+    openVpnExtraRemotes: "",
     extra: "",
     wgPeerExtra: "",
     openVpnAuth: false,
@@ -191,6 +197,7 @@ export function generateVpnConfig(
         "dev tun",
         `proto ${proto}`,
         `remote ${host} ${port(values.port)}`,
+        ...extraLines(values.openVpnExtraRemotes),
         "resolv-retry infinite",
         "nobind",
         "persist-key",
@@ -247,6 +254,17 @@ export function generateVpnConfig(
       const commonName = singleLine(values.ngateCommonName, "ngateCommonName", "CN сертификата");
       const sha1 = singleLine(values.ngateSha1, "ngateSha1", "SHA1 сертификата");
       const pin = singleLine(values.ngatePin, "ngatePin", "PIN контейнера");
+      const trustedRoot = singleLine(
+        values.ngateTrustedRoot,
+        "ngateTrustedRoot",
+        "Сертификат сервера",
+      );
+      if (trustedRoot !== "" && !/^[A-Za-z0-9+/]+={0,2}$/.test(trustedRoot)) {
+        throw new VpnConfigError(
+          "ngateTrustedRoot",
+          "Сертификат сервера: выберите файл DER или PEM ещё раз.",
+        );
+      }
       if (commonName.includes('"')) {
         throw new VpnConfigError("ngateCommonName", "CN сертификата не должен содержать кавычки.");
       }
@@ -261,6 +279,9 @@ export function generateVpnConfig(
       }
       if (pin !== "") {
         lines.push(`certificateContainerPIN=${pin}`);
+      }
+      if (trustedRoot !== "") {
+        lines.push(`pogrebokTrustedRootBase64=${trustedRoot}`);
       }
       lines.push("keepSession=true", ...extraLines(values.extra));
       break;
@@ -290,6 +311,20 @@ function cleanExtra(lines: string[]): string {
   return lines.join("\n").replaceAll(/\n{3,}/g, "\n\n").trim();
 }
 
+function normalizedOpenVpnProto(value: string | undefined): string | null {
+  const proto = value?.toLowerCase();
+  if (proto === undefined) {
+    return null;
+  }
+  if (["tcp", "tcp-client", "tcp4", "tcp4-client", "tcp6", "tcp6-client"].includes(proto)) {
+    return "tcp-client";
+  }
+  if (["udp", "udp4", "udp6"].includes(proto)) {
+    return "udp";
+  }
+  return null;
+}
+
 function unquote(value: string): string {
   return value.startsWith('"') && value.endsWith('"') ? value.slice(1, -1) : value;
 }
@@ -302,6 +337,9 @@ export function parseVpnConfig(
   const values = defaultVpnFormValues(protocol);
   const extra: string[] = [];
   const peerExtra: string[] = [];
+  const openVpnExtraRemotes: string[] = [];
+  let openVpnRemoteSeen = false;
+  let openVpnRemoteProto: string | null = null;
   let section = "";
   for (const original of text.replaceAll("\r\n", "\n").replaceAll("\r", "\n").split("\n")) {
     const line = original.trim();
@@ -346,11 +384,22 @@ export function parseVpnConfig(
       const tokens = line.split(/\s+/);
       switch (tokens[0]) {
         case "remote":
+          if (openVpnRemoteSeen) {
+            openVpnExtraRemotes.push(original);
+            continue;
+          }
+          openVpnRemoteSeen = true;
           values.gateway = tokens[1] ?? "";
           values.port = tokens[2] ?? "1194";
+          openVpnRemoteProto = normalizedOpenVpnProto(tokens[3]);
+          if (openVpnRemoteProto !== null) {
+            values.openVpnProto = openVpnRemoteProto;
+          }
           continue;
         case "proto":
-          values.openVpnProto = tokens[1] === "tcp-client" || tokens[1] === "tcp" ? "tcp-client" : "udp";
+          if (openVpnRemoteProto === null) {
+            values.openVpnProto = normalizedOpenVpnProto(tokens[1]) ?? "udp";
+          }
           continue;
         case "auth-user-pass":
           values.openVpnAuth = true;
@@ -400,6 +449,7 @@ export function parseVpnConfig(
       case "certificatecommonname": values.ngateCommonName = unquote(item.value); break;
       case "certificatesha1": values.ngateSha1 = unquote(item.value); break;
       case "certificatecontainerpin": values.ngatePin = unquote(item.value); break;
+      case "pogreboktrustedrootbase64": values.ngateTrustedRoot = item.value; break;
       case "keepsession": break;
       default:
         known = false;
@@ -410,5 +460,6 @@ export function parseVpnConfig(
   }
   values.extra = cleanExtra(extra);
   values.wgPeerExtra = cleanExtra(peerExtra);
+  values.openVpnExtraRemotes = cleanExtra(openVpnExtraRemotes);
   return values;
 }

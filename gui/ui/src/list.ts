@@ -1,8 +1,7 @@
-// Сетка бутылок главного окна (0.3, макет v5): единая сетка
-// `minmax(0,1fr) 86px 64px 74px 86px 110px` — бутылка · статус · RDP ·
-// старт/стоп · изменить · логин и пароль. Merge профилей БД с рантайм-событиями
-// демона по id; точечное обновление DOM по data-bottle-id (узлы живут
-// между событиями — фокус и hover не сбрасываются).
+// Сетка бутылок главного окна (0.4): бутылка · статус · RDP · старт/стоп ·
+// построчный импорт · изменить · логин и пароль. Merge профилей БД с
+// рантайм-событиями демона по id; точечное обновление DOM по data-bottle-id
+// (узлы живут между событиями — фокус и hover не сбрасываются).
 
 import { protocolLabel, protocolSupportsCredentials } from "./protocols";
 import type {
@@ -117,6 +116,8 @@ export interface GridHandlers {
   onAction: (id: string, action: BottleAction) => void;
   /** Порт берётся из data-атрибута кнопки при клике, а не из старого DOM-узла. */
   onRdp: (id: string, port: number) => void;
+  /** Импорт VPN-конфига или JSON-профиля в эту строку. */
+  onImport: (id: string) => void;
   onEdit: (id: string) => void;
   /** «Логин и пароль» (пункт 9): окно обновления кредов. */
   onCreds: (id: string) => void;
@@ -131,7 +132,7 @@ export function rowMeta(row: BottleRow, daemonDown: boolean): string {
   if (row.kind === "env") {
     parts.push(protocolLabel(row.protocol));
   } else {
-    parts.push("host-клиент");
+    parts.push("Legacy · host-клиент");
   }
   if (row.socks5 !== null) {
     parts.push(`socks5 :${row.socks5}`);
@@ -239,6 +240,14 @@ function buildGridRow(row: BottleRow, handlers: GridHandlers): HTMLElement {
     handlers.onAction(row.id, kind);
   });
 
+  const importButton = document.createElement("button");
+  importButton.type = "button";
+  importButton.className = "grid-btn";
+  importButton.dataset.role = "import";
+  importButton.textContent = "Импорт";
+  importButton.title = "Импортировать VPN-конфиг или JSON-профиль в эту бутылку";
+  importButton.addEventListener("click", () => handlers.onImport(row.id));
+
   const edit = document.createElement("button");
   edit.type = "button";
   edit.className = "grid-btn";
@@ -253,7 +262,7 @@ function buildGridRow(row: BottleRow, handlers: GridHandlers): HTMLElement {
   creds.textContent = "Логин и пароль";
   creds.addEventListener("click", () => handlers.onCreds(row.id));
 
-  item.append(main, pill, rdp, action, edit, creds);
+  item.append(main, pill, rdp, action, importButton, edit, creds);
   return item;
 }
 
@@ -338,18 +347,10 @@ function updateGridRow(
 
   const creds = item.querySelector<HTMLButtonElement>("[data-role=creds]");
   if (creds !== null) {
-    const unsupported =
-      row.kind === "host"
-        ? "У host-бутылки логин и пароль задаёт фирменный клиент"
-        : row.protocol === "wireguard"
-          ? "У WireGuard нет логина/пароля"
-          : null;
-    creds.disabled = unsupported !== null;
-    creds.classList.toggle("off", unsupported !== null);
-    if (unsupported !== null) {
-      creds.title = unsupported;
-    } else {
-      creds.title = "Обновить логин и пароль";
-    }
+    creds.disabled = false;
+    creds.classList.remove("off");
+    creds.title = row.kind === "env" && row.protocol === "wireguard"
+      ? "Настроить сохранённые данные RDP"
+      : "Настроить логины и пароли VPN и RDP";
   }
 }

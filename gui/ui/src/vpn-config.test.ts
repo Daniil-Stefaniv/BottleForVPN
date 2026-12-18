@@ -56,6 +56,57 @@ describe("генерация конфигов", () => {
     expect(generateVpnConfig("openvpn", parsed, false)).toContain("auth-user-pass");
   });
 
+  it("OpenVPN: все remote и транспорт первого remote переживают редактирование", () => {
+    const source = [
+      "client",
+      "dev tun",
+      "remote vpn1.example.com 443 tcp-client",
+      "remote vpn2.example.com 905 tcp-client",
+      "remote backup.example.com 905 tcp-client",
+      "resolv-retry infinite",
+      "nobind",
+      "persist-key",
+      "persist-tun",
+      "remote-cert-tls server",
+      "auth-user-pass",
+      "<ca>",
+      "TEST-CERTIFICATE",
+      "</ca>",
+      "",
+    ].join("\n");
+
+    const parsed = parseVpnConfig("openvpn", source);
+    expect(parsed).toMatchObject({
+      gateway: "vpn1.example.com",
+      port: "443",
+      openVpnProto: "tcp-client",
+      openVpnExtraRemotes:
+        "remote vpn2.example.com 905 tcp-client\nremote backup.example.com 905 tcp-client",
+    });
+
+    const regenerated = generateVpnConfig("openvpn", parsed, false);
+    expect(regenerated).toContain("proto tcp-client");
+    expect(regenerated.split("\n").filter((line) => line.startsWith("remote "))).toEqual([
+      "remote vpn1.example.com 443",
+      "remote vpn2.example.com 905 tcp-client",
+      "remote backup.example.com 905 tcp-client",
+    ]);
+    expect(regenerated).toContain("<ca>\nTEST-CERTIFICATE\n</ca>");
+    expect(parseVpnConfig("openvpn", regenerated)).toMatchObject(parsed);
+  });
+
+  it("OpenVPN: транспорт первого remote имеет приоритет над поздним proto", () => {
+    const parsed = parseVpnConfig(
+      "openvpn",
+      "remote vpn1.example.com 443 tcp-client\nremote vpn2.example.com 905 udp\nproto udp\n",
+    );
+
+    expect(parsed.openVpnProto).toBe("tcp-client");
+    const regenerated = generateVpnConfig("openvpn", parsed, false);
+    expect(regenerated).toContain("proto tcp-client");
+    expect(regenerated).toContain("remote vpn2.example.com 905 udp");
+  });
+
   it("OpenConnect: HTTPS, authgroup и servercert", () => {
     const text = generateVpnConfig("openconnect", {
       ...values("openconnect"),
@@ -98,12 +149,15 @@ describe("генерация конфигов", () => {
       ngateCommonName: "Test User",
       ngateSha1: sha1,
       ngatePin: "123456",
+      ngateTrustedRoot: "MAo=",
     }, false);
     expect(text).toContain("url=https://vpn.example.com");
     expect(text).toContain('certificateCommonName="Test User"');
     expect(text).toContain(`certificateSha1="${sha1}"`);
     expect(text).toContain("certificateContainerPIN=123456");
+    expect(text).toContain("pogrebokTrustedRootBase64=MAo=");
     expect(text).toContain("keepSession=true");
+    expect(parseVpnConfig("ngate", text).ngateTrustedRoot).toBe("MAo=");
   });
 });
 

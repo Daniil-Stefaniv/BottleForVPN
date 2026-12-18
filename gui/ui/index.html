@@ -11,8 +11,7 @@
       <header id="app-header">
         <span id="app-title">🍾 Погребок</span>
         <nav id="tabs">
-          <button class="tab active" data-screen="env">Env · 0</button>
-          <button class="tab" data-screen="host">Host · 0</button>
+          <button class="tab active" data-screen="env">Бутылки · 0</button>
           <button class="tab" data-screen="doctor">Диагностика</button>
         </nav>
         <button id="create-open" type="button" title="Новая бутылка">
@@ -25,7 +24,7 @@
 
       <section id="screen-bottles" class="screen screen-grid">
         <div class="grid-row grid-head">
-          <span>Бутылка</span><span>Статус</span><span></span><span></span><span></span><span></span>
+          <span>Бутылка</span><span>Статус</span><span></span><span></span><span></span><span></span><span></span>
         </div>
         <div id="bottle-grid"></div>
         <p id="grid-empty" class="muted" hidden>
@@ -104,36 +103,69 @@
       <!-- Экран блокировки (0.3): поверх главного, без пароля не пускает. -->
       <div id="lock-root" hidden></div>
 
-      <!-- Настройки (Ctrl+,, Task 18): смена мастер-пароля и путь к данным. -->
+      <!-- Настройки: мастер-пароль, общий перенос профилей и путь к данным. -->
       <dialog id="settings-dialog">
         <form id="settings-form">
           <h2>Настройки</h2>
-          <h3 class="settings-section">Смена мастер-пароля</h3>
+          <h3 class="settings-section">Безопасность</h3>
           <p class="section-hint">
             Новый пароль действует сразу; старым хранилище больше не открыть.
           </p>
-          <div class="field">
-            <label for="settings-old">Текущий пароль</label>
-            <input id="settings-old" type="password" autocomplete="current-password" />
-          </div>
-          <div class="field">
-            <label for="settings-new">Новый пароль</label>
-            <input id="settings-new" type="password" autocomplete="new-password" />
-          </div>
-          <div class="field">
-            <label for="settings-new2">Новый пароль ещё раз</label>
-            <input id="settings-new2" type="password" autocomplete="new-password" />
-          </div>
-          <p id="settings-error" hidden></p>
-          <h3 class="settings-section">Данные</h3>
-          <p class="section-hint">
-            Бутылки, конфиги и журналы живут в папке:
-            <code id="settings-data-dir">…</code>
-          </p>
-          <div class="form-actions">
-            <button type="submit" id="settings-submit" class="primary">
-              Сменить пароль
+          <div class="settings-transfer-actions">
+            <button
+              type="button"
+              id="settings-password-toggle"
+              aria-expanded="false"
+              aria-controls="settings-password-fields"
+            >
+              Сменить пароль от погребка
             </button>
+          </div>
+          <div id="settings-password-fields" hidden>
+            <div class="field">
+              <label for="settings-old">Текущий пароль</label>
+              <input id="settings-old" type="password" autocomplete="current-password" />
+            </div>
+            <div class="field">
+              <label for="settings-new">Новый пароль</label>
+              <input id="settings-new" type="password" autocomplete="new-password" />
+            </div>
+            <div class="field">
+              <label for="settings-new2">Новый пароль ещё раз</label>
+              <input id="settings-new2" type="password" autocomplete="new-password" />
+            </div>
+            <p id="settings-error" hidden></p>
+            <div class="settings-transfer-actions settings-password-actions">
+              <button type="submit" id="settings-submit" class="primary">
+                Сохранить новый пароль
+              </button>
+              <button type="button" id="settings-password-cancel">Отмена</button>
+            </div>
+          </div>
+
+          <h3 class="settings-section">Общий перенос профилей</h3>
+          <p class="section-hint">
+            Все бутылки с конфигами, сертификатами, DNS и пробросами. Логины,
+            пароли и PIN в файл не попадают. Храните файл конфиденциально.
+          </p>
+          <div class="settings-transfer-actions">
+            <button id="settings-profiles-export" type="button">
+              Экспорт профиля погребка
+            </button>
+            <button id="settings-profiles-import" type="button">
+              Импорт профиля погребка
+            </button>
+          </div>
+
+          <h3 class="settings-section">Данные</h3>
+          <p class="section-hint">Бутылки, конфиги и журналы живут в папке:</p>
+          <button
+            type="button"
+            id="settings-data-dir"
+            class="settings-data-path"
+            title="Открыть папку в проводнике"
+          >…</button>
+          <div class="form-actions">
             <button type="button" id="settings-close">Закрыть</button>
           </div>
         </form>
@@ -143,17 +175,41 @@
         <form id="creds-form">
           <h2>Логин и пароль</h2>
           <p class="section-hint">
-            Бутылка «<span id="creds-bottle-id"></span>» · хранятся в
-            зашифрованной БД, демон получает их только в память при старте.
+            Бутылка «<span id="creds-bottle-id"></span>». Сохранённые пароли не
+            показываются; оставьте поле пароля пустым, чтобы не менять его.
           </p>
-          <div class="field">
-            <label for="creds-username">Логин</label>
-            <input id="creds-username" autocomplete="username" />
-          </div>
-          <div class="field">
-            <label for="creds-password">Пароль</label>
-            <input id="creds-password" type="password" autocomplete="current-password" />
-          </div>
+          <section id="creds-vpn-section" class="creds-section">
+            <h3>VPN</h3>
+            <div class="field">
+              <label for="creds-username">Логин VPN</label>
+              <input id="creds-username" autocomplete="username" />
+            </div>
+            <div class="field">
+              <label for="creds-password">Пароль VPN</label>
+              <input id="creds-password" type="password" autocomplete="new-password" />
+              <p class="field-hint" id="creds-vpn-password-hint" hidden>
+                Пароль сохранён. Оставьте поле пустым, чтобы оставить прежний.
+              </p>
+            </div>
+          </section>
+          <section class="creds-section">
+            <h3>RDP</h3>
+            <label class="chk-row" for="creds-rdp-save">
+              <input id="creds-rdp-save" type="checkbox" />
+              использовать сохранённые данные при подключении
+            </label>
+            <div class="field">
+              <label for="creds-rdp-username">Логин RDP</label>
+              <input id="creds-rdp-username" autocomplete="off" placeholder="DOMAIN\user или user@domain" />
+            </div>
+            <div class="field">
+              <label for="creds-rdp-password">Пароль RDP</label>
+              <input id="creds-rdp-password" type="password" autocomplete="new-password" />
+              <p class="field-hint" id="creds-rdp-password-hint" hidden>
+                Пароль сохранён. Оставьте поле пустым, чтобы оставить прежний.
+              </p>
+            </div>
+          </section>
           <p id="creds-error" hidden></p>
           <div class="form-actions">
             <button type="submit" id="creds-submit" class="primary">Сохранить</button>

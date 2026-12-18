@@ -22,12 +22,18 @@ const HTML = `
 <main id="app">
   <dialog id="settings-dialog">
     <form id="settings-form">
-      <input id="settings-old" type="password" />
-      <input id="settings-new" type="password" />
-      <input id="settings-new2" type="password" />
-      <p id="settings-error" hidden></p>
-      <code id="settings-data-dir"></code>
-      <button type="submit" id="settings-submit">Сменить пароль</button>
+      <button type="button" id="settings-password-toggle" aria-expanded="false">Сменить пароль от погребка</button>
+      <div id="settings-password-fields" hidden>
+        <input id="settings-old" type="password" />
+        <input id="settings-new" type="password" />
+        <input id="settings-new2" type="password" />
+        <p id="settings-error" hidden></p>
+        <button type="submit" id="settings-submit">Сохранить новый пароль</button>
+        <button type="button" id="settings-password-cancel">Отмена</button>
+      </div>
+      <button type="button" id="settings-data-dir"></button>
+      <button type="button" id="settings-profiles-export">Экспорт профиля погребка</button>
+      <button type="button" id="settings-profiles-import">Импорт профиля погребка</button>
       <button type="button" id="settings-close">Закрыть</button>
     </form>
   </dialog>
@@ -51,6 +57,10 @@ function settingsDialog(): HTMLDialogElement {
 }
 
 function fill(oldPw: string, newPw: string, new2: string): void {
+  const fields = document.querySelector<HTMLElement>("#settings-password-fields")!;
+  if (fields.hidden) {
+    document.querySelector<HTMLButtonElement>("#settings-password-toggle")!.click();
+  }
   document.querySelector<HTMLInputElement>("#settings-old")!.value = oldPw;
   document.querySelector<HTMLInputElement>("#settings-new")!.value = newPw;
   document.querySelector<HTMLInputElement>("#settings-new2")!.value = new2;
@@ -75,10 +85,53 @@ describe("диалог настроек", () => {
     document.body.innerHTML = HTML;
     showSettings(makeDeps());
     expect(settingsDialog().open).toBe(true);
+    expect(document.querySelector("#settings-submit")?.textContent).toBe(
+      "Сохранить новый пароль",
+    );
+    expect(document.querySelector<HTMLElement>("#settings-password-fields")?.hidden).toBe(true);
+    expect(document.querySelector("#settings-profiles-export")?.textContent).toBe(
+      "Экспорт профиля погребка",
+    );
+    expect(document.querySelector("#settings-profiles-import")?.textContent).toBe(
+      "Импорт профиля погребка",
+    );
     await until(() => {
       expect(
         document.querySelector("#settings-data-dir")?.textContent,
       ).toContain("pogrebok");
+    });
+  });
+
+  it("форма пароля скрыта до нажатия, отмена её скрывает и очищает", () => {
+    document.body.innerHTML = HTML;
+    const deps = makeDeps();
+    showSettings(deps);
+    const fields = document.querySelector<HTMLElement>("#settings-password-fields")!;
+    const toggle = document.querySelector<HTMLButtonElement>("#settings-password-toggle")!;
+    expect(fields.hidden).toBe(true);
+    submitSettings();
+    expect(deps.changePassword).not.toHaveBeenCalled();
+
+    toggle.click();
+    expect(fields.hidden).toBe(false);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    fill("old", "new", "new");
+    document.querySelector<HTMLButtonElement>("#settings-password-cancel")!.click();
+    expect(fields.hidden).toBe(true);
+    expect(document.querySelector<HTMLInputElement>("#settings-old")!.value).toBe("");
+    expect(document.querySelector<HTMLInputElement>("#settings-new")!.value).toBe("");
+  });
+
+  it("клик по пути к данным открывает загруженную папку", async () => {
+    document.body.innerHTML = HTML;
+    const openDataDir = vi.fn(async () => {});
+    const deps = makeDeps({ openDataDir });
+    showSettings(deps);
+    const path = document.querySelector<HTMLButtonElement>("#settings-data-dir")!;
+    await until(() => expect(path.disabled).toBe(false));
+    path.click();
+    await until(() => {
+      expect(openDataDir).toHaveBeenCalledWith("C:\\Users\\daniil\\AppData\\Roaming\\pogrebok");
     });
   });
 
@@ -225,7 +278,7 @@ describe("состояние окна", () => {
     };
   }
 
-  it("восстановление: размер применяется, вкладка возвращается", async () => {
+  it("восстановление: вкладка возвращается, сохранённый размер не применяется", async () => {
     const store = {
       [UI_WIN_W_KEY]: "1280",
       [UI_WIN_H_KEY]: "800",
@@ -233,7 +286,7 @@ describe("состояние окна", () => {
     };
     const deps = makeWindowDeps(store);
     const tab = await restoreWindowState(deps);
-    expect(deps.applyWindowSize).toHaveBeenCalledWith(1280, 800);
+    expect(deps.applyWindowSize).not.toHaveBeenCalled();
     expect(tab).toBe("host");
   });
 

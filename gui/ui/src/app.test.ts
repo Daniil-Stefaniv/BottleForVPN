@@ -1,12 +1,12 @@
 // Тесты каркаса приложения 0.3: список из БД работает без демона,
-// вкладки Env/Host фильтруют сетку, статусы — push-события + watchdog,
+// общий список содержит Linux- и legacy-профили, статусы — push-события + watchdog,
 // командная панель (запуск/остановка демона, консоль), диалог
 // «Логин и пароль». Мост GuiApi подменяется заглушкой (setGuiApi);
 // модули перезагружаются в каждом тесте — состояние каркаса чистое.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { GuiApi } from "./backend";
-import type { BottleListRowWire, DaemonStatsWire } from "./ipc";
+import type { BottleEditorDataWire, BottleListRowWire, DaemonStatsWire } from "./ipc";
 
 const ROWS: BottleListRowWire[] = [
   {
@@ -50,8 +50,7 @@ const HTML = `
 <main id="app">
   <header id="app-header">
     <nav id="tabs">
-      <button class="tab active" data-screen="env">Env · 0</button>
-      <button class="tab" data-screen="host">Host · 0</button>
+      <button class="tab active" data-screen="env">Бутылки · 0</button>
       <button class="tab" data-screen="doctor">Диагностика</button>
     </nav>
     <button id="create-open" type="button">+ Создать бутылку</button>
@@ -92,26 +91,60 @@ const HTML = `
   <div id="toast" hidden></div>
   <dialog id="settings-dialog">
     <form id="settings-form">
-      <input id="settings-old" type="password" />
-      <input id="settings-new" type="password" />
-      <input id="settings-new2" type="password" />
-      <p id="settings-error" hidden></p>
-      <code id="settings-data-dir"></code>
-      <button type="submit" id="settings-submit">Сменить пароль</button>
+      <button type="button" id="settings-password-toggle" aria-expanded="false">Сменить пароль от погребка</button>
+      <div id="settings-password-fields" hidden>
+        <input id="settings-old" type="password" />
+        <input id="settings-new" type="password" />
+        <input id="settings-new2" type="password" />
+        <p id="settings-error" hidden></p>
+        <button type="submit" id="settings-submit">Сохранить новый пароль</button>
+        <button type="button" id="settings-password-cancel">Отмена</button>
+      </div>
+      <button type="button" id="settings-data-dir"></button>
+      <button type="button" id="settings-profiles-export">Экспорт профиля погребка</button>
+      <button type="button" id="settings-profiles-import">Импорт профиля погребка</button>
       <button type="button" id="settings-close">Закрыть</button>
     </form>
   </dialog>
   <dialog id="creds-dialog">
     <form id="creds-form">
       <span id="creds-bottle-id"></span>
-      <input id="creds-username" />
-      <input id="creds-password" type="password" />
+      <section id="creds-vpn-section" class="creds-section">
+        <input id="creds-username" />
+        <input id="creds-password" type="password" />
+        <p id="creds-vpn-password-hint" hidden></p>
+      </section>
+      <section class="creds-section">
+        <input id="creds-rdp-save" type="checkbox" />
+        <input id="creds-rdp-username" />
+        <input id="creds-rdp-password" type="password" />
+        <p id="creds-rdp-password-hint" hidden></p>
+      </section>
       <p id="creds-error" hidden></p>
       <button type="submit" id="creds-submit">Сохранить</button>
       <button type="button" id="creds-cancel">Отмена</button>
     </form>
   </dialog>
 </main>`;
+
+function editorData(id: string): BottleEditorDataWire {
+  const protocol = id === "office-a" ? "wireguard" as const : "openvpn" as const;
+  return {
+    profile: {
+      id,
+      name: id,
+      kind: "env",
+      vpn: { protocol, config: `${id}.conf` },
+      expose: { socks5: 0, forwards: [], dns: null, launch: null },
+    },
+    has_credentials: protocol === "openvpn",
+    vpn_username: protocol === "openvpn" ? "stored-vpn-user" : null,
+    has_config: true,
+    config_text: null,
+    has_rdp_credentials: false,
+    rdp_username: null,
+  };
+}
 
 /** Заглушка GuiApi: каждый метод — vi.fn с рабочим дефолтом. */
 function makeGuiApi(overrides: Partial<GuiApi> = {}): GuiApi {
@@ -131,10 +164,14 @@ function makeGuiApi(overrides: Partial<GuiApi> = {}): GuiApi {
     setSetting: vi.fn(async () => {}),
     applyWindowSize: vi.fn(async () => {}),
     updateCredentials: vi.fn(async () => {}),
+    updateBottleCredentials: vi.fn(async () => {}),
     logEvent: vi.fn(async () => {}),
     openEditor: vi.fn(async () => {}),
-    getBottle: vi.fn(async () => null),
+    getBottle: vi.fn(async (id: string) => editorData(id)),
     saveBottle: vi.fn(async () => {}),
+    exportProfiles: vi.fn(async () => 0),
+    importProfiles: vi.fn(async () => ({ created: 0, updated: 0, requires_confirmation: false, conflicts: [] })),
+    importBottle: vi.fn(async () => ({ kind: "config" as const, updated: 1, requires_confirmation: false, description: "текстовый VPN-конфиг" })),
     deleteBottle: vi.fn(async () => {}),
     ...overrides,
   };
@@ -182,7 +219,7 @@ describe("главное окно 0.3", () => {
     app.mountApp({ once: true });
 
     await until(() => {
-      expect(gridIds().sort()).toEqual(["office-a", "office-b"]);
+      expect(gridIds().sort()).toEqual(["legacy-ac", "office-a", "office-b"]);
     });
     // Мета-строка честно сообщает, что демон выключен (пункт 6: список
     // показывается и без демона).
@@ -211,7 +248,7 @@ describe("главное окно 0.3", () => {
     ).toBe(true);
   });
 
-  it("счётчики вкладок: Env · 2 / Host · 1", async () => {
+  it("единая вкладка показывает все бутылки, вкладки Host нет", async () => {
     const { app, backend } = await boot();
     backend.setGuiApi(makeGuiApi());
     app.mountApp({ once: true });
@@ -220,31 +257,23 @@ describe("главное окно 0.3", () => {
       expect(
         document.querySelector<HTMLButtonElement>('[data-screen="env"]')
           ?.textContent,
-      ).toBe("Env · 2");
+      ).toBe("Бутылки · 3");
     });
-    expect(
-      document.querySelector<HTMLButtonElement>('[data-screen="host"]')
-        ?.textContent,
-    ).toBe("Host · 1");
+    expect(document.querySelector('[data-screen="host"]')).toBeNull();
+    expect(gridIds().sort()).toEqual(["legacy-ac", "office-a", "office-b"]);
   });
 
-  it("вкладка Host фильтрует сетку до host-бутылок", async () => {
+  it("существующий host-профиль остаётся в списке с пометкой Legacy", async () => {
     const { app, backend } = await boot();
     backend.setGuiApi(makeGuiApi());
     app.mountApp({ once: true });
 
     await until(() => {
-      expect(gridIds()).toHaveLength(2);
+      expect(gridIds()).toHaveLength(3);
     });
-    document.querySelector<HTMLButtonElement>('[data-screen="host"]')?.click();
-    expect(gridIds()).toEqual(["legacy-ac"]);
-    expect(
-      document.querySelector<HTMLButtonElement>('[data-screen="host"]')
-        ?.classList.contains("active"),
-    ).toBe(true);
-    // Обратно на Env — обе env-бутылки на месте.
-    document.querySelector<HTMLButtonElement>('[data-screen="env"]')?.click();
-    expect(gridIds().sort()).toEqual(["office-a", "office-b"]);
+    expect(gridRow("legacy-ac")?.querySelector(".grid-meta")?.textContent).toContain(
+      "Legacy · host-клиент",
+    );
   });
 
   it("StateChanged обновляет строку и счётчик активных в панели", async () => {
@@ -252,7 +281,7 @@ describe("главное окно 0.3", () => {
     backend.setGuiApi(makeGuiApi());
     app.mountApp({ once: true });
     await until(() => {
-      expect(gridIds()).toHaveLength(2);
+      expect(gridIds()).toHaveLength(3);
     });
 
     app.handleDaemonEvent({
@@ -298,7 +327,7 @@ describe("главное окно 0.3", () => {
     backend.setGuiApi(api);
     app.mountApp({ once: true });
     await until(() => {
-      expect(gridIds()).toHaveLength(2);
+      expect(gridIds()).toHaveLength(3);
     });
 
     app.handleDaemonEvent({
@@ -323,7 +352,7 @@ describe("главное окно 0.3", () => {
     backend.setGuiApi(makeGuiApi());
     app.mountApp({ once: true });
     await until(() => {
-      expect(gridIds()).toHaveLength(2);
+      expect(gridIds()).toHaveLength(3);
     });
     app.handleDaemonEvent({
       StateChanged: {
@@ -356,7 +385,7 @@ describe("главное окно 0.3", () => {
     backend.setGuiApi(api);
     app.mountApp({ once: true });
     await until(() => {
-      expect(gridIds()).toHaveLength(2);
+      expect(gridIds()).toHaveLength(3);
     });
 
     await app.daemonWatchdog();
@@ -378,7 +407,7 @@ describe("главное окно 0.3", () => {
     backend.setGuiApi(api);
     app.mountApp({ once: true });
     await until(() => {
-      expect(gridIds()).toHaveLength(2);
+      expect(gridIds()).toHaveLength(3);
     });
 
     await app.performBottleAction("office-a", "start");
@@ -420,7 +449,7 @@ describe("главное окно 0.3", () => {
     app.setConfirmAction(() => true);
     app.mountApp({ once: true });
     await until(() => {
-      expect(gridIds()).toHaveLength(2);
+      expect(gridIds()).toHaveLength(3);
     });
 
     await app.performBottleAction("office-a", "start");
@@ -453,7 +482,7 @@ describe("главное окно 0.3", () => {
     backend.setGuiApi(api);
     app.mountApp({ once: true });
     await until(() => {
-      expect(gridIds()).toHaveLength(2);
+      expect(gridIds()).toHaveLength(3);
     });
 
     await app.performBottleAction("office-b", "start");
@@ -470,6 +499,10 @@ describe("главное окно 0.3", () => {
     expect(document.querySelector("#creds-bottle-id")?.textContent).toBe(
       "office-b",
     );
+    expect(document.querySelector<HTMLInputElement>("#creds-username")?.value).toBe(
+      "stored-vpn-user",
+    );
+    expect(document.querySelector<HTMLInputElement>("#creds-password")?.value).toBe("");
     document.querySelector<HTMLInputElement>("#creds-username")!.value =
       "vpn-user";
     document.querySelector<HTMLInputElement>("#creds-password")!.value =
@@ -479,10 +512,16 @@ describe("главное окно 0.3", () => {
       ?.dispatchEvent(new Event("submit", { cancelable: true }));
 
     await until(() => {
-      expect(api.updateCredentials).toHaveBeenCalledWith(
+      expect(api.updateBottleCredentials).toHaveBeenCalledWith(
         "office-b",
-        "vpn-user",
-        "s3cret",
+        {
+          save_vpn_credentials: true,
+          vpn_username: "vpn-user",
+          vpn_password: "s3cret",
+          save_rdp_credentials: false,
+          rdp_username: "",
+          rdp_password: "",
+        },
       );
     });
     // Креды сохранены — старт повторяется автоматически.
@@ -497,7 +536,7 @@ describe("главное окно 0.3", () => {
     backend.setGuiApi(api);
     app.mountApp({ once: true });
     await until(() => {
-      expect(gridIds()).toHaveLength(2);
+      expect(gridIds()).toHaveLength(3);
     });
 
     // Кнопка активна только у openvpn-бутылки.
@@ -514,6 +553,10 @@ describe("главное окно 0.3", () => {
     expect(document.querySelector("#creds-bottle-id")?.textContent).toBe(
       "office-b",
     );
+    expect(document.querySelector<HTMLInputElement>("#creds-username")?.value).toBe(
+      "stored-vpn-user",
+    );
+    expect(document.querySelector<HTMLInputElement>("#creds-password")?.value).toBe("");
     document.querySelector<HTMLInputElement>("#creds-username")!.value =
       "vpn-user";
     document.querySelector<HTMLInputElement>("#creds-password")!.value =
@@ -523,13 +566,67 @@ describe("главное окно 0.3", () => {
       ?.dispatchEvent(new Event("submit", { cancelable: true }));
 
     await until(() => {
-      expect(api.updateCredentials).toHaveBeenCalledWith(
+      expect(api.updateBottleCredentials).toHaveBeenCalledWith(
         "office-b",
-        "vpn-user",
-        "s3cret",
+        {
+          save_vpn_credentials: true,
+          vpn_username: "vpn-user",
+          vpn_password: "s3cret",
+          save_rdp_credentials: false,
+          rdp_username: "",
+          rdp_password: "",
+        },
       );
     });
     expect(dialog?.open).toBe(false);
+  });
+
+  it("WireGuard: VPN-секция скрыта, но RDP-доступ сохраняется", async () => {
+    const { app, backend } = await boot();
+    const api = makeGuiApi();
+    backend.setGuiApi(api);
+    app.mountApp({ once: true });
+    await until(() => expect(gridIds()).toHaveLength(3));
+
+    const button = gridRow("office-a")?.querySelector<HTMLButtonElement>("[data-role=creds]");
+    expect(button?.disabled).toBe(false);
+    button?.click();
+    const dialog = document.querySelector<HTMLDialogElement>("#creds-dialog");
+    await until(() => expect(dialog?.open).toBe(true));
+    expect(document.querySelector<HTMLElement>("#creds-vpn-section")?.hidden).toBe(true);
+    document.querySelector<HTMLInputElement>("#creds-rdp-save")!.click();
+    document.querySelector<HTMLInputElement>("#creds-rdp-username")!.value = "DOMAIN\\user";
+    document.querySelector<HTMLInputElement>("#creds-rdp-password")!.value = "rdp-test-secret";
+    document.querySelector<HTMLFormElement>("#creds-form")!
+      .dispatchEvent(new Event("submit", { cancelable: true }));
+
+    await until(() => {
+      expect(api.updateBottleCredentials).toHaveBeenCalledWith("office-a", {
+        save_vpn_credentials: false,
+        vpn_username: "",
+        vpn_password: "",
+        save_rdp_credentials: true,
+        rdp_username: "DOMAIN\\user",
+        rdp_password: "rdp-test-secret",
+      });
+    });
+  });
+
+  it("демон автоматически запускается при первичном отказе подключения", async () => {
+    const { app, backend } = await boot();
+    const api = makeGuiApi({
+      daemonConnect: vi.fn(async () => {}).mockRejectedValueOnce(new Error(DAEMON_DOWN)),
+    });
+    backend.setGuiApi(api);
+    const start = vi.fn(async () => {});
+    app.setDaemonApi({ start, status: vi.fn(async () => ({ running: false, log_tail: "" })) });
+    app.mountApp({ once: true });
+
+    await until(() => {
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(api.daemonConnect).toHaveBeenCalledTimes(2);
+      expect(document.querySelector("#cmd-status")?.textContent).toContain("демон работает");
+    });
   });
 
   it("«Запустить демона»: спавн pogrebok-daemon, затем подключение и sync", async () => {
@@ -541,15 +638,17 @@ describe("главное окно 0.3", () => {
     });
     backend.setGuiApi(api);
     const start = vi.fn(async () => {});
-    app.setDaemonApi({
-      start,
-      status: vi.fn(async () => ({ running: false, log_tail: "" })),
-    });
     app.mountApp({ once: true });
     await until(() => {
       expect(
         document.querySelector<HTMLElement>("#cmd-daemon-start")?.hidden,
       ).toBe(false);
+    });
+    // Ручная кнопка остаётся для явно остановленного демона; первичный
+    // автозапуск здесь не активен, потому что API подключаем после mount.
+    app.setDaemonApi({
+      start,
+      status: vi.fn(async () => ({ running: false, log_tail: "" })),
     });
 
     document.querySelector<HTMLButtonElement>("#cmd-daemon-start")?.click();
@@ -571,7 +670,7 @@ describe("главное окно 0.3", () => {
     app.setConfirmAction(() => true);
     app.mountApp({ once: true });
     await until(() => {
-      expect(gridIds()).toHaveLength(2);
+      expect(gridIds()).toHaveLength(3);
     });
 
     document.querySelector<HTMLButtonElement>("#cmd-daemon-stop")?.click();
@@ -594,7 +693,7 @@ describe("главное окно 0.3", () => {
     }));
     app.mountApp({ once: true });
     await until(() => {
-      expect(gridIds()).toHaveLength(2);
+      expect(gridIds()).toHaveLength(3);
     });
 
     document.querySelector<HTMLButtonElement>("#cmd-console")?.click();
@@ -621,7 +720,7 @@ describe("главное окно 0.3", () => {
     }));
     app.mountApp({ once: true });
     await until(() => {
-      expect(gridIds()).toHaveLength(2);
+      expect(gridIds()).toHaveLength(3);
     });
 
     document
@@ -651,7 +750,7 @@ describe("главное окно 0.3", () => {
     backend.setGuiApi(api);
     app.mountApp({ once: true });
     await until(() => {
-      expect(gridIds()).toHaveLength(2);
+      expect(gridIds()).toHaveLength(3);
     });
 
     document.dispatchEvent(
@@ -684,21 +783,17 @@ describe("главное окно 0.3", () => {
     backend.setGuiApi(api);
     app.mountApp({ once: true });
 
-    // Восстановленная вкладка Host фильтрует сетку до host-бутылок.
+    // Сохранённый host из старой версии переводится на общий список.
     await until(() => {
-      expect(gridIds()).toEqual(["legacy-ac"]);
+      expect(gridIds()).toHaveLength(3);
+      expect(store["ui.tab"]).toBe("env");
     });
     expect(
       document
-        .querySelector<HTMLButtonElement>('[data-screen="host"]')
+        .querySelector<HTMLButtonElement>('[data-screen="env"]')
         ?.classList.contains("active"),
     ).toBe(true);
-
-    // Переключение вкладки перезаписывает настройку.
-    document.querySelector<HTMLButtonElement>('[data-screen="env"]')?.click();
-    await until(() => {
-      expect(store["ui.tab"]).toBe("env");
-    });
+    expect(document.querySelector('[data-screen="host"]')).toBeNull();
   });
 
   it("ошибка БД при list — тостом, сетка пустая", async () => {
@@ -728,7 +823,7 @@ describe("главное окно 0.3", () => {
     backend.setGuiApi(api);
     app.mountApp({ once: true });
     await until(() => {
-      expect(gridIds()).toHaveLength(2);
+      expect(gridIds()).toHaveLength(3);
     });
 
     document.querySelector<HTMLButtonElement>("#create-open")?.click();
@@ -767,7 +862,7 @@ describe("главное окно 0.3", () => {
     backend.setGuiApi(api);
     app.mountApp({ once: true });
     await until(() => {
-      expect(gridIds()).toHaveLength(2);
+      expect(gridIds()).toHaveLength(3);
     });
     const callsBefore = (api.listBottles as ReturnType<typeof vi.fn>).mock
       .calls.length;
@@ -783,5 +878,125 @@ describe("главное окно 0.3", () => {
         (api.listBottles as ReturnType<typeof vi.fn>).mock.calls.length,
       ).toBeGreaterThan(callsBefore);
     });
+  });
+
+  it("импорт с конфликтом использует нативное подтверждение и не перезаписывает при отмене", async () => {
+    const { app, backend } = await boot();
+    const importProfiles = vi.fn(async (_path: string, overwrite: boolean) => ({
+      created: 0,
+      updated: overwrite ? 1 : 0,
+      requires_confirmation: !overwrite,
+      conflicts: overwrite ? [] : ["office-a"],
+    }));
+    backend.setGuiApi(makeGuiApi({ importProfiles }));
+    const confirmImport = vi.fn(async () => false);
+    app.setProfileTransferHost({
+      pickExport: async () => null,
+      pickImport: async () => "C:\\transfer\\profiles.json",
+      confirmImport,
+    });
+    app.mountApp({ once: true });
+    await until(() => {
+      expect(gridIds()).toHaveLength(3);
+    });
+
+    document.querySelector<HTMLButtonElement>("#settings-profiles-import")?.click();
+    await until(() => {
+      expect(confirmImport).toHaveBeenCalledWith(
+        "Обновить существующие профили: office-a? " +
+          "Их локальные логины, пароли и PIN сохранятся.",
+      );
+    });
+    expect(importProfiles).toHaveBeenCalledTimes(1);
+    expect(importProfiles).toHaveBeenCalledWith("C:\\transfer\\profiles.json", false);
+  });
+
+  it("после подтверждения импорт повторяется с overwrite и показывает результат", async () => {
+    const { app, backend } = await boot();
+    const importProfiles = vi.fn(async (_path: string, overwrite: boolean) => ({
+      created: 0,
+      updated: overwrite ? 1 : 0,
+      requires_confirmation: !overwrite,
+      conflicts: overwrite ? [] : ["office-a"],
+    }));
+    backend.setGuiApi(makeGuiApi({ importProfiles }));
+    app.setProfileTransferHost({
+      pickExport: async () => null,
+      pickImport: async () => "C:\\transfer\\profiles.json",
+      confirmImport: async () => true,
+    });
+    app.mountApp({ once: true });
+    await until(() => {
+      expect(gridIds()).toHaveLength(3);
+    });
+
+    document.querySelector<HTMLButtonElement>("#settings-profiles-import")?.click();
+    await until(() => {
+      expect(document.querySelector("#toast")?.textContent).toContain(
+        "Импорт завершён: создано 0, обновлено 1",
+      );
+    });
+    expect(importProfiles).toHaveBeenNthCalledWith(2, "C:\\transfer\\profiles.json", true);
+  });
+
+  it("построчный импорт не записывает файл при отмене предпросмотра", async () => {
+    const { app, backend } = await boot();
+    const importBottle = vi.fn(async () => ({
+      kind: "config" as const,
+      updated: 0,
+      requires_confirmation: true,
+      description: "текстовый VPN-конфиг",
+    }));
+    backend.setGuiApi(makeGuiApi({ importBottle }));
+    const confirmBottleImport = vi.fn(async () => false);
+    app.setProfileTransferHost({
+      pickExport: async () => null,
+      pickImport: async () => null,
+      pickBottleImport: async () => "C:\\transfer\\console_client.ini",
+      confirmBottleImport,
+    });
+
+    await app.performBottleImport("office-a");
+    expect(confirmBottleImport).toHaveBeenCalledWith(
+      "Заменить данные бутылки «office-a»? Импорт: текстовый VPN-конфиг. " +
+        "Локальные логины, пароли и PIN сохранятся.",
+    );
+    expect(importBottle).toHaveBeenCalledTimes(1);
+    expect(importBottle).toHaveBeenCalledWith(
+      "office-a",
+      "C:\\transfer\\console_client.ini",
+      false,
+    );
+  });
+
+  it("построчный JSON-импорт подтверждается и обновляет только выбранную бутылку", async () => {
+    const { app, backend } = await boot();
+    const importBottle = vi.fn(async (_id: string, _path: string, overwrite: boolean) => ({
+      kind: "profile" as const,
+      updated: overwrite ? 1 : 0,
+      requires_confirmation: !overwrite,
+      description: "профиль «Офис»: конфиг, сертификаты, DNS и пробросы",
+    }));
+    backend.setGuiApi(makeGuiApi({ importBottle }));
+    app.setProfileTransferHost({
+      pickExport: async () => null,
+      pickImport: async () => null,
+      pickBottleImport: async () => "C:\\transfer\\office.json",
+      confirmBottleImport: async () => true,
+    });
+
+    await app.performBottleImport("office-a");
+    expect(importBottle).toHaveBeenNthCalledWith(
+      2,
+      "office-a",
+      "C:\\transfer\\office.json",
+      true,
+    );
+    expect(document.querySelector("#toast")?.textContent).toContain(
+      "Импорт в бутылку office-a завершён",
+    );
+    expect(document.querySelector("#toast")?.textContent).toContain(
+      "сертификаты, DNS и пробросы",
+    );
   });
 });

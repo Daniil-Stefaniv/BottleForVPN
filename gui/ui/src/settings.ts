@@ -17,8 +17,12 @@ export interface SettingsDeps {
   changePassword(oldPassword: string, newPassword: string): Promise<string | null>;
   /** Папка данных приложения (показывается в диалоге). */
   dataDir(): Promise<string>;
+  /** Открыть папку данных в системном файловом менеджере. */
+  openDataDir?(path: string): Promise<void>;
   /** Краткое инфо-сообщение (тост успеха). */
   onInfo?(message: string): void;
+  /** Ошибка открытия папки или другого действия настроек. */
+  onError?(message: string): void;
 }
 
 /**
@@ -32,8 +36,11 @@ export function showSettings(deps: SettingsDeps): void {
   const newInput = document.querySelector<HTMLInputElement>("#settings-new");
   const new2Input = document.querySelector<HTMLInputElement>("#settings-new2");
   const errorElement = document.querySelector<HTMLElement>("#settings-error");
-  const dataDirElement = document.querySelector<HTMLElement>("#settings-data-dir");
+  const dataDirElement = document.querySelector<HTMLButtonElement>("#settings-data-dir");
   const closeButton = document.querySelector<HTMLButtonElement>("#settings-close");
+  const passwordToggle = document.querySelector<HTMLButtonElement>("#settings-password-toggle");
+  const passwordFields = document.querySelector<HTMLElement>("#settings-password-fields");
+  const passwordCancel = document.querySelector<HTMLButtonElement>("#settings-password-cancel");
   if (
     dialog === null ||
     form === null ||
@@ -41,7 +48,11 @@ export function showSettings(deps: SettingsDeps): void {
     newInput === null ||
     new2Input === null ||
     errorElement === null ||
-    closeButton === null
+    dataDirElement === null ||
+    closeButton === null ||
+    passwordToggle === null ||
+    passwordFields === null ||
+    passwordCancel === null
   ) {
     return;
   }
@@ -53,40 +64,80 @@ export function showSettings(deps: SettingsDeps): void {
     errorElement.textContent = message;
     errorElement.hidden = false;
   };
+  const clearPasswords = (): void => {
+    oldInput.value = "";
+    newInput.value = "";
+    new2Input.value = "";
+    errorElement.hidden = true;
+    errorElement.textContent = "";
+  };
+  const showPasswordFields = (visible: boolean): void => {
+    passwordFields.hidden = !visible;
+    passwordToggle.setAttribute("aria-expanded", String(visible));
+    if (visible) {
+      oldInput.focus();
+    } else {
+      clearPasswords();
+    }
+  };
 
-  oldInput.value = "";
-  newInput.value = "";
-  new2Input.value = "";
-  errorElement.hidden = true;
-  errorElement.textContent = "";
-  if (dataDirElement !== null) {
-    dataDirElement.textContent = "…";
-    deps
-      .dataDir()
-      .then((dir) => {
-        dataDirElement.textContent = dir;
-      })
-      .catch(() => {
-        dataDirElement.textContent = "недоступна";
-      });
-  }
+  let dataDirValue = "";
+  clearPasswords();
+  passwordFields.hidden = true;
+  passwordToggle.setAttribute("aria-expanded", "false");
+  dataDirElement.textContent = "…";
+  dataDirElement.disabled = true;
+  deps
+    .dataDir()
+    .then((dir) => {
+      dataDirValue = dir;
+      dataDirElement.textContent = dir;
+      dataDirElement.disabled = false;
+    })
+    .catch(() => {
+      dataDirElement.textContent = "недоступна";
+    });
 
   const cleanup = (): void => {
     form.removeEventListener("submit", onSubmit);
     closeButton.removeEventListener("click", onClose);
+    passwordToggle.removeEventListener("click", onPasswordToggle);
+    passwordCancel.removeEventListener("click", onPasswordCancel);
+    dataDirElement.removeEventListener("click", onOpenDataDir);
     dialog.removeEventListener("cancel", onCancel);
   };
   const onClose = (): void => {
     cleanup();
     dialog.close();
   };
-  // Esc у <dialog> генерирует cancel — то же закрытие без изменений.
-  const onCancel = (): void => {
+  const onCancel = (event: Event): void => {
+    event.preventDefault();
     cleanup();
     dialog.close();
   };
+  const onPasswordToggle = (): void => {
+    showPasswordFields(passwordFields.hidden);
+    if (passwordFields.hidden) {
+      passwordToggle.focus();
+    }
+  };
+  const onPasswordCancel = (): void => {
+    showPasswordFields(false);
+    passwordToggle.focus();
+  };
+  const onOpenDataDir = (): void => {
+    if (dataDirValue === "" || deps.openDataDir === undefined) {
+      return;
+    }
+    void deps.openDataDir(dataDirValue).catch((error: unknown) => {
+      deps.onError?.(error instanceof Error ? error.message : String(error));
+    });
+  };
   const onSubmit = (event: Event): void => {
     event.preventDefault();
+    if (passwordFields.hidden) {
+      return;
+    }
     const oldPassword = oldInput.value;
     const newPassword = newInput.value;
     if (newPassword === "") {
@@ -119,9 +170,12 @@ export function showSettings(deps: SettingsDeps): void {
 
   form.addEventListener("submit", onSubmit);
   closeButton.addEventListener("click", onClose);
+  passwordToggle.addEventListener("click", onPasswordToggle);
+  passwordCancel.addEventListener("click", onPasswordCancel);
+  dataDirElement.addEventListener("click", onOpenDataDir);
   dialog.addEventListener("cancel", onCancel);
   dialog.showModal();
-  oldInput.focus();
+  passwordToggle.focus();
 }
 
 // ---------------------------------------------------------------------------
@@ -194,30 +248,14 @@ export interface WindowStateDeps {
 }
 
 /**
- * Восстанавливает состояние окна из БД: применяет сохранённый размер
- * (мусор/отсутствие игнорируются) и возвращает сохранённую вкладку
- * (null — открыть вкладку по умолчанию).
+ * Восстанавливает только активную вкладку. Геометрия окна намеренно не
+ * применяется: изменение размера после разблокировки могло сместить окно
+ * за видимую область экрана. Старые ui.win_* остаются legacy-настройками.
  */
 export async function restoreWindowState(
   deps: WindowStateDeps,
 ): Promise<string | null> {
-  const [widthRaw, heightRaw, tab] = await Promise.all([
-    deps.getSetting(UI_WIN_W_KEY),
-    deps.getSetting(UI_WIN_H_KEY),
-    deps.getSetting(UI_TAB_KEY),
-  ]);
-  const width = Number(widthRaw);
-  const height = Number(heightRaw);
-  if (
-    Number.isFinite(width) &&
-    Number.isFinite(height) &&
-    width >= 400 &&
-    width <= 10_000 &&
-    height >= 300 &&
-    height <= 10_000
-  ) {
-    await deps.applyWindowSize(width, height);
-  }
+  const tab = await deps.getSetting(UI_TAB_KEY);
   return tab !== null && tab !== "" ? tab : null;
 }
 

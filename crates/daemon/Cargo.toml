@@ -39,7 +39,7 @@ socket2 = "0.6"
 # Single-instance демона: CreateMutexW (Win32); WinSock — сырой setsockopt
 # IP_UNICAST_IF/IPV6_UNICAST_IF привязки исходящих сокетов (T9).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_Networking_WinSock"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_Networking_WinSock"] }
 
 [dev-dependencies]
 # Тесты хранилища и диспетчера работают во временных каталогах.

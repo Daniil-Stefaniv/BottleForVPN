@@ -1,6 +1,6 @@
 [package]
 name = "pogrebok-gui"
-version = "0.4.0"
+version = "0.9.0"
 description = "Погребок — графический интерфейс управления бутылками"
 edition = "2021"
 rust-version = "1.85"
@@ -36,6 +36,15 @@ tokio-stream = "0.1"
 getrandom = "0.3"
 tracing = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "net", "io-util"] }
+# RDP: Credential Manager и UI Automation штатного MSTSC (только Windows).
+windows = { version = "0.62.2", features = [
+  "Win32_Foundation",
+  "Win32_Security_Credentials",
+  "Win32_System_Com",
+  "Win32_System_Ole",
+  "Win32_System_Variant",
+  "Win32_UI_Accessibility"
+] }
 
 [profile.release]
 strip = true

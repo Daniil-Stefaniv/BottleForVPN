@@ -77,12 +77,16 @@ export interface ForwardPort {
 /** Данные бутылки для формы редактора (команда `get_bottle`). */
 export interface BottleEditorDataWire {
   profile: BottleProfile;
-  /** Сохранены ли логин/пароль в хранилище. */
+  /** Сохранены ли логин/пароль в хранилище. Пароль сюда не возвращается. */
   has_credentials: boolean;
+  vpn_username: string | null;
   /** Текст конфига уже в БД (edit без нового файла сохранит его). */
   has_config: boolean;
   /** Сам текст для конструктора; доступен только в разблокированном редакторе. */
   config_text: string | null;
+  /** Отдельные RDP-креды; сохранённый пароль сюда не возвращается. */
+  has_rdp_credentials: boolean;
+  rdp_username: string | null;
 }
 
 /** Контекст открытого редактора (команда `editor_context`). */
@@ -91,6 +95,18 @@ export interface EditorContextWire {
   id: string | null;
   /** Последнее известное состояние (up-бутылка — баннер и запрет удаления). */
   state: string | null;
+}
+
+/** Обновление VPN- и RDP-доступа без раскрытия сохранённых паролей. */
+export interface UpdateBottleCredentialsWire {
+  save_vpn_credentials: boolean;
+  vpn_username: string;
+  /** Пустая строка при имеющемся пароле — сохранить прежний. */
+  vpn_password: string;
+  save_rdp_credentials: boolean;
+  rdp_username: string;
+  /** Пустая строка при имеющемся пароле — сохранить прежний. */
+  rdp_password: string;
 }
 
 /** Аргументы команды `save_bottle` (форма редактора). */
@@ -114,12 +130,30 @@ export interface SaveBottleArgsWire {
   save_credentials: boolean;
   username?: string;
   password?: string;
+  save_rdp_credentials: boolean;
+  rdp_username?: string;
+  /** Пустая строка при edit — оставить прежний пароль. */
+  rdp_password?: string;
 }
 
 /** Событие `bottles-changed` (эмитит Rust после мутации БД). */
 export interface BottlesChangedWire {
-  action: "created" | "updated" | "deleted";
+  action: "created" | "updated" | "deleted" | "imported";
   id: string;
+}
+
+export interface ProfileImportOutcomeWire {
+  created: number;
+  updated: number;
+  requires_confirmation: boolean;
+  conflicts: string[];
+}
+
+export interface BottleImportOutcomeWire {
+  kind: "config" | "profile";
+  updated: number;
+  requires_confirmation: boolean;
+  description: string;
 }
 
 /** BottleState на проводе: строка-юнит или объект с причиной. */

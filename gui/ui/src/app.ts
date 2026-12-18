@@ -1,4 +1,5 @@
-// Каркас приложения 0.3: вкладки Env/Host/Диагностика, сетка бутылок из
+// Каркас приложения 0.4: общий список Linux-бутылок и legacy-профилей,
+// вкладка «Диагностика», сетка бутылок из
 // БД (работает без демона), статусы — push-событиями демона (замена
 // поллинга; watchdog 30 с ловит тихий разрыв), командная панель демона
 // (запуск/остановка/консоль). Список читает `list_bottles` из
@@ -18,11 +19,26 @@ import { remediesForText, type Remedy } from "./remedies";
 import { collectLogs, loadDoctor } from "./doctor";
 import {
   installHotkeys,
-  installWindowSizePersist,
   persistTab,
   restoreWindowState,
   showSettings,
 } from "./settings";
+
+export interface ProfileTransferHost {
+  pickExport(): Promise<string | null>;
+  pickImport(): Promise<string | null>;
+  /** Файл для импорта в конкретную строку: VPN-конфиг или JSON профиля. */
+  pickBottleImport?(): Promise<string | null>;
+  /** Нативный диалог Tauri: WebView2 может молча отклонять window.confirm. */
+  confirmImport?(message: string): Promise<boolean>;
+  confirmBottleImport?(message: string): Promise<boolean>;
+}
+
+let profileTransferHost: ProfileTransferHost | null = null;
+
+export function setProfileTransferHost(host: ProfileTransferHost): void {
+  profileTransferHost = host;
+}
 
 /** API спавна демона (Rust-команда start_daemon), подменяется в тестах. */
 export interface DaemonApi {
@@ -113,9 +129,6 @@ const pendingActions = new Map<string, BottleAction>();
 
 let daemonDown = false;
 
-/** Активная вкладка списка. */
-let currentTab: "env" | "host" = "env";
-
 /** Последние строки (для перерисовки при событиях без запроса к БД). */
 let rowsCache: BottleRow[] = [];
 
@@ -149,24 +162,24 @@ export function isDaemonDownNow(): boolean {
   return daemonDown;
 }
 
-/** Перерисовка сетки (фильтр вкладки), счётчиков и командной панели. */
+/** Перерисовка общей сетки, счётчика и командной панели. */
 function renderAll(rows: BottleRow[]): void {
-  const envCount = rows.filter((row) => row.kind === "env").length;
-  const hostCount = rows.length - envCount;
   for (const tab of document.querySelectorAll<HTMLButtonElement>(".tab")) {
     if (tab.dataset.screen === "env") {
-      tab.textContent = `Env · ${envCount}`;
-    } else if (tab.dataset.screen === "host") {
-      tab.textContent = `Host · ${hostCount}`;
+      tab.textContent = `Бутылки · ${rows.length}`;
     }
   }
-  const visible = rows.filter((row) => row.kind === currentTab);
-  renderBottleGrid(visible, daemonDown, pendingActions, {
+  // Host не предлагается для новых профилей, но существующие legacy-бутылки
+  // остаются видимыми и управляемыми рядом с Linux-бутылками.
+  renderBottleGrid(rows, daemonDown, pendingActions, {
     onAction: (id, action) => {
       void performBottleAction(id, action);
     },
     onRdp: (id, port) => {
       void performRdpLaunch(id, port);
+    },
+    onImport: (id) => {
+      void performBottleImport(id);
     },
     onEdit: (id) => {
       const row = rowsCache.find((item) => item.id === id);
@@ -341,6 +354,43 @@ export async function performRdpLaunch(id: string, port: number): Promise<void> 
   }
 }
 
+/** Универсальный импорт в одну строку: текстовый VPN-конфиг или JSON профиля. */
+export async function performBottleImport(id: string): Promise<void> {
+  const host = profileTransferHost;
+  if (host?.pickBottleImport === undefined) {
+    return;
+  }
+  try {
+    const path = await host.pickBottleImport();
+    if (path === null) {
+      return;
+    }
+    let outcome = await gui().importBottle(id, path, false);
+    if (outcome.requires_confirmation) {
+      const restartWarning = activeBottleIds().includes(id)
+        ? "\nРаботающая бутылка применит изменения после перезапуска."
+        : "";
+      const confirmation =
+        `Заменить данные бутылки «${id}»? Импорт: ${outcome.description}. ` +
+        `Локальные логины, пароли и PIN сохранятся.${restartWarning}`;
+      const confirmed = host.confirmBottleImport
+        ? await host.confirmBottleImport(confirmation)
+        : confirmAction(confirmation);
+      if (!confirmed) {
+        return;
+      }
+      outcome = await gui().importBottle(id, path, true);
+    }
+    showToast(
+      `Импорт в бутылку ${id} завершён: ${outcome.description}.`,
+      "success",
+    );
+    await refreshBottles();
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : String(error));
+  }
+}
+
 /**
  * «Логин и пароль» (пункт 9): модальный диалог обновления кредов
  * бутылки; сохранение — в зашифрованную БД с синхронизацией демону.
@@ -348,13 +398,18 @@ export async function performRdpLaunch(id: string, port: number): Promise<void> 
  * решения «нет сохранённого логина/пароля»).
  */
 function openCredsDialog(id: string, opts?: { thenStart?: boolean }): void {
-  void askCredentials(id).then(async (creds) => {
-    if (creds === null) {
-      return;
-    }
+  void (async () => {
     try {
-      await gui().updateCredentials(id, creds.username, creds.password);
-      showToast(`Логин и пароль бутылки ${id} сохранены`, "success");
+      const data = await gui().getBottle(id);
+      if (data === null) {
+        throw new Error(`бутылка не найдена: ${id}`);
+      }
+      const creds = await askCredentials(id, data);
+      if (creds === null) {
+        return;
+      }
+      await gui().updateBottleCredentials(id, creds);
+      showToast(`Данные доступа бутылки ${id} сохранены`, "success");
       await refreshBottles();
       if (opts?.thenStart === true) {
         await performBottleAction(id, "start");
@@ -362,7 +417,7 @@ function openCredsDialog(id: string, opts?: { thenStart?: boolean }): void {
     } catch (error) {
       showToast(error instanceof Error ? error.message : String(error));
     }
-  });
+  })();
 }
 
 /**
@@ -423,18 +478,16 @@ async function onDaemonStop(): Promise<void> {
 
 /** Переключение экранов: активный таб + видимость секций. */
 export function switchScreen(screen: string): void {
-  if (screen === "env" || screen === "host") {
-    currentTab = screen;
-  }
+  // Сохранённое значение host из прежних версий переводим на общий список.
+  const activeScreen = screen === "host" ? "env" : screen;
   for (const tab of document.querySelectorAll<HTMLButtonElement>(".tab")) {
-    tab.classList.toggle("active", tab.dataset.screen === screen);
+    tab.classList.toggle("active", tab.dataset.screen === activeScreen);
   }
-  const sectionId =
-    screen === "env" || screen === "host" ? "screen-bottles" : `screen-${screen}`;
+  const sectionId = activeScreen === "env" ? "screen-bottles" : `screen-${activeScreen}`;
   for (const section of document.querySelectorAll<HTMLElement>(".screen")) {
     section.hidden = section.id !== sectionId;
   }
-  if (screen === "doctor") {
+  if (activeScreen === "doctor") {
     mountDoctorConsole();
     loadDoctor().catch((error: unknown) => {
       showToast(error instanceof Error ? error.message : String(error));
@@ -442,12 +495,12 @@ export function switchScreen(screen: string): void {
   } else {
     destroyDoctorConsole();
   }
-  if (screen === "env" || screen === "host") {
+  if (activeScreen === "env") {
     renderAll(rowsCache);
   }
   // Вкладка — часть состояния окна (ui.tab), восстанавливается при запуске.
   try {
-    persistTab(gui(), screen);
+    persistTab(gui(), activeScreen);
   } catch {
     // Мост ещё не привязан (монтирование до разблокировки) — не страшно.
   }
@@ -459,7 +512,13 @@ function openSettingsDialog(): void {
     changePassword: (oldPassword, newPassword) =>
       gui().changePassword(oldPassword, newPassword),
     dataDir: () => gui().dataDir(),
+    openDataDir: async (path) => {
+      if (revealInDir !== null) {
+        await revealInDir(path);
+      }
+    },
     onInfo: (message) => showToast(message, "success"),
+    onError: (message) => showToast(message),
   });
 }
 
@@ -549,6 +608,67 @@ async function onApplianceUpgrade(force: boolean): Promise<void> {
   await loadDoctor().catch(() => undefined);
 }
 
+/** Экспорт переносимого файла: предупреждаем, что встроенные ключи сохраняются. */
+async function onProfilesExport(): Promise<void> {
+  if (profileTransferHost === null) {
+    return;
+  }
+  if (!confirmAction(
+    "Экспорт сохранит настройки, пробросы, сертификаты и встроенные криптографические ключи VPN. " +
+      "Логины, пароли и PIN не попадут в файл. Храните файл как конфиденциальный. Продолжить?",
+  )) {
+    return;
+  }
+  try {
+    const path = await profileTransferHost.pickExport();
+    if (path === null) {
+      return;
+    }
+    const count = await gui().exportProfiles(path);
+    showToast(`Экспортировано профилей: ${count}. Файл: ${path}`, "success");
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : String(error));
+  }
+}
+
+/** Импорт: конфликты сначала показываются, обновление — только после подтверждения. */
+async function onProfilesImport(): Promise<void> {
+  if (profileTransferHost === null) {
+    return;
+  }
+  try {
+    const path = await profileTransferHost.pickImport();
+    if (path === null) {
+      return;
+    }
+    let outcome = await gui().importProfiles(path, false);
+    if (outcome.requires_confirmation) {
+      const active = activeBottleIds();
+      const activeConflicts = outcome.conflicts.filter((id) => active.includes(id));
+      const restartWarning = activeConflicts.length > 0
+        ? `\nАктивные бутылки (${activeConflicts.join(", ")}) применят изменения после перезапуска.`
+        : "";
+      const confirmation =
+        `Обновить существующие профили: ${outcome.conflicts.join(", ")}? ` +
+        `Их локальные логины, пароли и PIN сохранятся.${restartWarning}`;
+      const confirmed = profileTransferHost.confirmImport
+        ? await profileTransferHost.confirmImport(confirmation)
+        : confirmAction(confirmation);
+      if (!confirmed) {
+        return;
+      }
+      outcome = await gui().importProfiles(path, true);
+    }
+    showToast(
+      `Импорт завершён: создано ${outcome.created}, обновлено ${outcome.updated}. ` +
+        "Введите учётные данные на этом ПК.",
+      "success",
+    );
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : String(error));
+  }
+}
+
 /** Открыть редактор бутылки (окно ОС в Tauri, overlay в демо). */
 function openEditorWindow(id: string | null, state: string | null): void {
   gui()
@@ -574,6 +694,22 @@ export function mountApp(options?: { once?: boolean }): { noop: boolean } {
       openEditorWindow(null, null);
     });
   document
+    .querySelector<HTMLButtonElement>("#settings-profiles-export")
+    ?.addEventListener("click", () => {
+      if (document.querySelector<HTMLDialogElement>("#settings-dialog")?.open) {
+        document.querySelector<HTMLButtonElement>("#settings-close")?.click();
+      }
+      void onProfilesExport();
+    });
+  document
+    .querySelector<HTMLButtonElement>("#settings-profiles-import")
+    ?.addEventListener("click", () => {
+      if (document.querySelector<HTMLDialogElement>("#settings-dialog")?.open) {
+        document.querySelector<HTMLButtonElement>("#settings-close")?.click();
+      }
+      void onProfilesImport();
+    });
+  document
     .querySelector<HTMLButtonElement>("#settings-open")
     ?.addEventListener("click", () => {
       openSettingsDialog();
@@ -588,7 +724,8 @@ export function mountApp(options?: { once?: boolean }): { noop: boolean } {
       void daemonWatchdog();
     },
   });
-  // Состояние окна из БД: размер (ui.win_w/ui.win_h) и последняя вкладка.
+  // Восстанавливаем только активную вкладку. Размер и положение окна после
+  // разблокировки не меняем: автоматический resize мог увести его за экран.
   void restoreWindowState(gui())
     .then((savedTab) => {
       if (
@@ -606,6 +743,7 @@ export function mountApp(options?: { once?: boolean }): { noop: boolean } {
       created: `Бутылка ${payload.id} создана`,
       updated: `Профиль ${payload.id} обновлён`,
       deleted: `Бутылка ${payload.id} удалена`,
+      imported: "Профили импортированы",
     } as const;
     showToast(messages[payload.action], "success");
     void refreshBottles();
@@ -674,6 +812,11 @@ export function mountApp(options?: { once?: boolean }): { noop: boolean } {
         daemonDown = true;
         runtimeCache.clear();
         remerge();
+        // Демон — часть приложения: после открытия GUI поднимаем его сами.
+        // Если он уже работал, daemonConnect выше просто подключился к нему.
+        if (daemonApi !== null) {
+          await onStartDaemon();
+        }
       } else {
         showToast(error instanceof Error ? error.message : String(error));
       }
@@ -683,8 +826,6 @@ export function mountApp(options?: { once?: boolean }): { noop: boolean } {
     window.setInterval(() => {
       void daemonWatchdog();
     }, WATCHDOG_MS);
-    // Размер окна — в БД с дебаунсом (восстановит restoreWindowState).
-    installWindowSizePersist(gui());
   }
   return { noop: true };
 }

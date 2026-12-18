@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 use bottle_core::profile::TunnelProtocol;
 use bottle_core::protocol::UpArgs;
 
-use crate::bottles::write_secret_file;
+use crate::bottles::{write_pid_file, write_secret_file};
 use crate::error::AgentError;
-use crate::netns::{run_in_ns, NetnsHandle};
+use crate::netns::{run_cmd, run_in_ns, set_mode, NetnsHandle};
 
 const CONNECT_WAIT: Duration = Duration::from_secs(60);
 const CONNECT_POLL: Duration = Duration::from_secs(1);
@@ -30,11 +30,17 @@ pub struct ConnectorSpec {
     pub program: &'static str,
     /// Аргументы; секреты сюда не помещаются.
     pub args: Vec<String>,
+    /// Вспомогательная служба, которая должна работать в том же namespace.
+    /// Нужна NGate: консольный клиент соединяется с `ngatetun` по локальному сокету.
+    pub helper_program: Option<&'static str>,
+    /// Публичный сертификат сервера NGate (DER или PEM) из профиля.
+    /// Устанавливается в общий `mRoot` NGate-appliance перед запуском клиента.
+    pub trusted_root: Option<Vec<u8>>,
     /// Конфиг, записываемый в tmpfs с правами 0600.
     pub config_path: PathBuf,
     pub config: String,
     /// Интерфейс, появление которого означает готовность туннеля.
-    /// Пустая строка (NGate) — первый новый интерфейс кроме lo и veth.
+    /// Пустая строка (NGate) — появление настоящего tunN/tapN.
     pub interface: &'static str,
     /// Секретный stdin (OpenConnect); после записи канал закрывается.
     pub stdin_secret: Option<String>,
@@ -63,6 +69,9 @@ pub fn prepare(args: &UpArgs, run_dir: &Path) -> Result<ConnectorSpec, AgentErro
 /// Записывает конфиг, запускает коннектор и ждёт его интерфейс.
 pub async fn launch(handle: &mut NetnsHandle, spec: ConnectorSpec) -> Result<(), AgentError> {
     write_secret_file(&spec.config_path, &spec.config)?;
+    if let Some(certificate) = &spec.trusted_root {
+        install_ngate_trusted_root(&spec.config_path, certificate)?;
+    }
     let log_path = spec
         .config_path
         .with_file_name(format!("{}.log", spec.name));
@@ -74,6 +83,59 @@ pub async fn launch(handle: &mut NetnsHandle, spec: ConnectorSpec) -> Result<(),
     })?;
 
     let ns = handle.ns_name.clone();
+    let mut helper_log_path = None;
+    if let Some(helper_program) = spec.helper_program {
+        let path = spec
+            .config_path
+            .with_file_name(format!("{}-service.log", spec.name));
+        let log = std::fs::File::create(&path).map_err(|error| {
+            AgentError::TunnelFailed(format!(
+                "не удалось создать лог службы {}: {error}",
+                spec.name
+            ))
+        })?;
+        let log_err = log.try_clone().map_err(|error| {
+            AgentError::TunnelFailed(format!(
+                "не удалось открыть лог службы {}: {error}",
+                spec.name
+            ))
+        })?;
+        let child = Command::new("ip")
+            .args(["netns", "exec", &ns, helper_program])
+            .stdin(Stdio::null())
+            .stdout(log)
+            .stderr(log_err)
+            .spawn()
+            .map_err(|error| {
+                AgentError::TunnelFailed(format!(
+                    "не удалось запустить службу {}: {error}",
+                    spec.name
+                ))
+            })?;
+        let pid = child.id();
+        handle.helper_child = Some(child);
+        write_pid_file(&spec.config_path.with_file_name("pid-helper"), pid)?;
+        helper_log_path = Some(path);
+
+        // Даём локальному сокету службы появиться до запуска клиента.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if let Some(status) = handle
+            .helper_child
+            .as_mut()
+            .and_then(|child| child.try_wait().ok())
+            .flatten()
+        {
+            return Err(AgentError::TunnelFailed(format!(
+                "служба {} завершилась ({status}) при запуске{}",
+                spec.name,
+                helper_log_path
+                    .as_deref()
+                    .map(|path| log_hint(path, &spec.redact, "службы ngate"))
+                    .unwrap_or_default()
+            )));
+        }
+    }
+
     let mut command = Command::new("ip");
     command
         .args(["netns", "exec", &ns, spec.program])
@@ -107,22 +169,39 @@ pub async fn launch(handle: &mut NetnsHandle, spec: ConnectorSpec) -> Result<(),
         spec.interface
     };
     loop {
-        if interface_ready(handle, spec.interface) {
-            return Ok(());
+        if let Some(status) = handle
+            .helper_child
+            .as_mut()
+            .and_then(|child| child.try_wait().ok())
+            .flatten()
+        {
+            return Err(AgentError::TunnelFailed(format!(
+                "служба {} завершилась ({status}) до создания {}{}",
+                spec.name,
+                interface_label,
+                helper_log_path
+                    .as_deref()
+                    .map(|path| log_hint(path, &spec.redact, "службы ngate"))
+                    .unwrap_or_default()
+            )));
         }
-        if handle
+        // Сначала ранняя смерть: иначе системные tunl0/sit0 или гонка выхода
+        // могут скрыть исходную ошибку загрузчика/аутентификации.
+        if let Some(status) = handle
             .tunnel_child
             .as_mut()
             .and_then(|child| child.try_wait().ok())
             .flatten()
-            .is_some()
         {
             return Err(AgentError::TunnelFailed(format!(
-                "процесс {} завершился до создания {}{}",
+                "процесс {} завершился ({status}) до создания {}{}",
                 spec.name,
                 interface_label,
                 log_hint(&log_path, &spec.redact, spec.name)
             )));
+        }
+        if interface_ready(handle, spec.interface) {
+            return Ok(());
         }
         if Instant::now() + CONNECT_POLL > deadline {
             return Err(AgentError::TunnelFailed(format!(
@@ -160,6 +239,8 @@ fn prepare_openconnect(args: &UpArgs, run_dir: &Path) -> Result<ConnectorSpec, A
         name: "openconnect",
         program: "openconnect",
         args: argv,
+        helper_program: None,
+        trusted_root: None,
         config_path,
         config: args.config.clone(),
         interface: "tun0",
@@ -184,6 +265,8 @@ fn prepare_openfortivpn(args: &UpArgs, run_dir: &Path) -> Result<ConnectorSpec, 
             "--pppd-ifname=ppp0".to_string(),
             "--pppd-accept-remote=1".to_string(),
         ],
+        helper_program: None,
+        trusted_root: None,
         config_path,
         config,
         interface: "ppp0",
@@ -219,6 +302,8 @@ fn prepare_snx_rs(args: &UpArgs, run_dir: &Path) -> Result<ConnectorSpec, AgentE
             "--if-name".to_string(),
             "tun0".to_string(),
         ],
+        helper_program: None,
+        trusted_root: None,
         config_path,
         config,
         interface: "tun0",
@@ -229,31 +314,139 @@ fn prepare_snx_rs(args: &UpArgs, run_dir: &Path) -> Result<ConnectorSpec, AgentE
 
 fn prepare_ngate(args: &UpArgs, run_dir: &Path) -> Result<ConnectorSpec, AgentError> {
     let config_path = run_dir.join("console_client.ini");
-    let mut argv = vec!["--config".to_string(), utf8_path(&config_path, "NGate")?];
-    let mut stdin_secret = None;
+    let (mut config, ignore_crl_errors, trusted_root) = ngate_profile(&args.config)?;
     if let (Some(username), Some(password)) = (&args.username, &args.password) {
-        // У официального клиента есть только секретный флаг -p, который
-        // раскрывает пароль в /proc/<pid>/cmdline. Поэтому логин передаём
-        // аргументом, а пароль — на интерактивный запрос через stdin.
-        argv.extend(["--username".to_string(), username.clone()]);
-        stdin_secret = Some(format!("{password}\n"));
-    } else {
-        argv.push("--non-interactive".to_string());
+        // Официальный шаблон NGate принимает username/password в INI. Это
+        // надёжнее интерактивного stdin и не раскрывает пароль в cmdline.
+        // Старые значения заменяем, чтобы сохранённые креды имели приоритет.
+        config = config
+            .lines()
+            .filter(|line| {
+                let Some((key, _)) = line.split_once('=') else {
+                    return true;
+                };
+                !key.trim().eq_ignore_ascii_case("username")
+                    && !key.trim().eq_ignore_ascii_case("password")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        ensure_trailing_newline(&mut config);
+        config.push_str(&format!("username={username}\npassword={password}\n"));
+    }
+    let mut argv = vec![
+        "--config".to_string(),
+        utf8_path(&config_path, "NGate")?,
+        "--verbose".to_string(),
+        // Агент не имеет интерактивного терминала: недостающие параметры
+        // должны дать понятную ошибку, а не попытку чтения из stdin.
+        "--non-interactive".to_string(),
+    ];
+    if ignore_crl_errors {
+        // У внутреннего УЦ может не быть CDP/CRL. Это осознанное исключение
+        // только для конкретного профиля; проверка сертификата шлюза остаётся.
+        argv.push("--ignore".to_string());
     }
     Ok(ConnectorSpec {
         name: "ngate",
         program: "/opt/cprongate/ngateconsoleclient",
         args: argv,
+        helper_program: Some("/opt/cprongate/ngatetun"),
+        trusted_root,
         config_path,
-        config: args.config.clone(),
+        config,
         interface: "",
-        stdin_secret,
+        stdin_secret: None,
         redact: secrets(args),
     })
 }
 
-/// Проверяет заданный интерфейс либо, для NGate, появление любого
-/// туннельного интерфейса поверх исходных lo и veth бутылки.
+/// Извлекает служебные директивы Погребка, не передавая их официальному
+/// клиенту NGate. Сертификат — публичные DER/PEM-данные в base64; логин,
+/// пароль и PIN в этой директиве не переносятся.
+fn ngate_profile(config: &str) -> Result<(String, bool, Option<Vec<u8>>), AgentError> {
+    const MAX_CERTIFICATE_SIZE: usize = 2 * 1024 * 1024;
+    let mut ignore = false;
+    let mut encoded_root = None;
+    let filtered = config
+        .lines()
+        .filter(|line| {
+            let Some((key, value)) = line.split_once('=') else {
+                return true;
+            };
+            let key = key.trim();
+            if key.eq_ignore_ascii_case("pogrebokIgnoreCrlErrors") {
+                ignore = matches!(value.trim(), "true" | "1" | "yes");
+                return false;
+            }
+            if key.eq_ignore_ascii_case("pogrebokTrustedRootBase64") {
+                encoded_root = Some(value.trim().to_string());
+                return false;
+            }
+            true
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let trusted_root = match encoded_root {
+        None => None,
+        Some(encoded) if encoded.is_empty() => {
+            return Err(AgentError::InvalidConfig(
+                "сертификат сервера NGate пуст".to_string(),
+            ));
+        }
+        Some(encoded) => {
+            use base64::Engine as _;
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|_| {
+                    AgentError::InvalidConfig(
+                        "сертификат сервера NGate повреждён: ожидается base64".to_string(),
+                    )
+                })?;
+            if decoded.is_empty() || decoded.len() > MAX_CERTIFICATE_SIZE {
+                return Err(AgentError::InvalidConfig(
+                    "сертификат сервера NGate пуст или превышает 2 МиБ".to_string(),
+                ));
+            }
+            let is_der = decoded.first() == Some(&0x30);
+            let is_pem = String::from_utf8_lossy(&decoded).contains("-----BEGIN CERTIFICATE-----");
+            if !is_der && !is_pem {
+                return Err(AgentError::InvalidConfig(
+                    "сертификат сервера NGate должен быть в формате DER или PEM".to_string(),
+                ));
+            }
+            Some(decoded)
+        }
+    };
+    let mut filtered = filtered;
+    if config.ends_with('\n') && !filtered.is_empty() {
+        filtered.push('\n');
+    }
+    Ok((filtered, ignore, trusted_root))
+}
+
+/// Устанавливает публичный корень в общий CSP store NGate-appliance. Store
+/// общий для network namespace, поэтому сертификаты не удаляются при остановке:
+/// иначе одна бутылка могла бы нарушить другую. Повторный запуск идемпотентно
+/// устанавливает тот же публичный сертификат, закрытые ключи здесь отсутствуют.
+fn install_ngate_trusted_root(config_path: &Path, certificate: &[u8]) -> Result<(), AgentError> {
+    let path = config_path.with_file_name("ngate-trusted-root.cer");
+    std::fs::write(&path, certificate)?;
+    set_mode(&path, 0o600)?;
+    let path = utf8_path(&path, "NGate")?;
+    run_cmd(
+        "/opt/cprocsp/bin/amd64/certmgr",
+        &["-install", "-store", "mRoot", "-file", &path],
+    )
+    .map_err(|error| {
+        AgentError::TunnelFailed(format!(
+            "не удалось установить сертификат сервера NGate в хранилище КриптоПро: {error}"
+        ))
+    })?;
+    Ok(())
+}
+
+/// Проверяет заданный интерфейс либо, для NGate, появление настоящего
+/// туннеля. Встроенные tunl0/sit0 и служебный veth бутылки не считаются VPN.
 fn interface_ready(handle: &NetnsHandle, expected: &str) -> bool {
     if !expected.is_empty() {
         return run_in_ns(&handle.ns_name, &["ip", "link", "show", "dev", expected]).is_ok();
@@ -261,11 +454,18 @@ fn interface_ready(handle: &NetnsHandle, expected: &str) -> bool {
     let Ok(output) = run_in_ns(&handle.ns_name, &["ip", "-o", "link", "show"]) else {
         return false;
     };
-    let veth = format!("b{}", handle.slot.idx);
+    ngate_interface_ready(&output)
+}
+
+fn ngate_interface_ready(output: &str) -> bool {
     output.lines().any(|line| {
         line.split(':').nth(1).map(str::trim).is_some_and(|name| {
             let name = name.split('@').next().unwrap_or(name);
-            name != "lo" && name != veth
+            ["tun", "tap"].iter().any(|prefix| {
+                name.strip_prefix(prefix).is_some_and(|suffix| {
+                    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                })
+            })
         })
     })
 }
@@ -453,6 +653,7 @@ mod tests {
             TunnelProtocol::OpenConnect,
             TunnelProtocol::Openfortivpn,
             TunnelProtocol::SnxRs,
+            TunnelProtocol::Ngate,
         ] {
             let mut injected = args(protocol, "server=vpn.example\n");
             injected.password = Some("secret\nmalicious=true".to_string());
@@ -465,20 +666,33 @@ mod tests {
     }
 
     #[test]
-    fn ngate_uses_official_console_and_never_exposes_password_in_argv() {
+    fn ngate_uses_official_console_and_credentials_only_in_secret_config() {
         let spec = prepare(
-            &args(TunnelProtocol::Ngate, "[connection]\n"),
+            &args(
+                TunnelProtocol::Ngate,
+                "url=https://vpn.example\nusername=old-user\npassword=old-password\n",
+            ),
             Path::new("/run/bottles/office-a"),
         )
         .unwrap();
         assert_eq!(spec.program, "/opt/cprongate/ngateconsoleclient");
+        assert_eq!(spec.helper_program, Some("/opt/cprongate/ngatetun"));
         assert_eq!(spec.interface, "");
-        assert_eq!(spec.stdin_secret.as_deref(), Some("s3cret\n"));
-        assert!(!spec.args.contains(&"--non-interactive".to_string()));
-        assert!(!spec
-            .args
-            .iter()
-            .any(|arg| arg == "-p" || arg == "--password" || arg.contains("s3cret")));
+        assert!(spec.args.contains(&"--verbose".to_string()));
+        assert!(spec.args.contains(&"--non-interactive".to_string()));
+        assert_eq!(spec.stdin_secret, None);
+        assert_eq!(
+            spec.config,
+            "url=https://vpn.example\nusername=user@corp\npassword=s3cret\n"
+        );
+        assert!(!spec.args.iter().any(|arg| {
+            arg == "-u"
+                || arg == "--username"
+                || arg == "-p"
+                || arg == "--password"
+                || arg.contains("user@corp")
+                || arg.contains("s3cret")
+        }));
 
         let mut cert_only = args(TunnelProtocol::Ngate, "[connection]\n");
         cert_only.username = None;
@@ -486,6 +700,67 @@ mod tests {
         let spec = prepare(&cert_only, Path::new("/run/bottles/office-a")).unwrap();
         assert!(spec.args.contains(&"--non-interactive".to_string()));
         assert_eq!(spec.stdin_secret, None);
+    }
+
+    #[test]
+    fn ngate_ignore_crl_is_opt_in_and_directive_is_not_passed_to_client() {
+        let default_spec = prepare(
+            &args(TunnelProtocol::Ngate, "url=https://vpn.example\n"),
+            Path::new("/run/bottles/office-a"),
+        )
+        .unwrap();
+        assert!(!default_spec.args.contains(&"--ignore".to_string()));
+
+        let mut crl_args = args(
+            TunnelProtocol::Ngate,
+            "url=https://vpn.example\npogrebokIgnoreCrlErrors=true\nkeepSession=true\n",
+        );
+        crl_args.username = None;
+        crl_args.password = None;
+        let spec = prepare(&crl_args, Path::new("/run/bottles/office-a")).unwrap();
+        assert!(spec.args.contains(&"--ignore".to_string()));
+        assert_eq!(spec.config, "url=https://vpn.example\nkeepSession=true\n");
+    }
+
+    #[test]
+    fn ngate_trusted_root_is_decoded_and_not_passed_to_client() {
+        let mut root_args = args(
+            TunnelProtocol::Ngate,
+            "url=https://vpn.example\npogrebokTrustedRootBase64=MAoCAQE=\nkeepSession=true\n",
+        );
+        root_args.username = None;
+        root_args.password = None;
+        let spec = prepare(&root_args, Path::new("/run/bottles/office-a")).unwrap();
+        assert_eq!(spec.trusted_root, Some(vec![0x30, 0x0a, 0x02, 0x01, 0x01]));
+        assert_eq!(spec.config, "url=https://vpn.example\nkeepSession=true\n");
+
+        let invalid = args(
+            TunnelProtocol::Ngate,
+            "url=https://vpn.example\npogrebokTrustedRootBase64=not-base64!\n",
+        );
+        let error = prepare(&invalid, Path::new("/run/bottles/office-a")).unwrap_err();
+        assert!(error.to_string().contains("base64"));
+    }
+
+    #[test]
+    fn ngate_readiness_ignores_kernel_and_service_interfaces() {
+        let initial = "1: lo: <LOOPBACK,UP> mtu 65536\n\
+                       2: tunl0@NONE: <NOARP> mtu 1480\n\
+                       3: sit0@NONE: <NOARP> mtu 1480\n\
+                       4: b1@if5: <BROADCAST,UP> mtu 1500\n";
+        assert!(!ngate_interface_ready(initial));
+        assert!(ngate_interface_ready(&format!(
+            "{initial}5: tun0: <POINTOPOINT,UP> mtu 1400\n"
+        )));
+        assert!(ngate_interface_ready(&format!(
+            "{initial}5: tap7@if9: <BROADCAST,UP> mtu 1500\n"
+        )));
+        assert!(!ngate_interface_ready(&format!(
+            "{initial}5: tun: <POINTOPOINT> mtu 1400\n"
+        )));
+        assert!(!ngate_interface_ready(&format!(
+            "{initial}5: tunnel0: <POINTOPOINT> mtu 1400\n"
+        )));
     }
 
     #[test]

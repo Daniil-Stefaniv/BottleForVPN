@@ -84,13 +84,47 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp, path)
+        replace_file(&tmp, path)
     };
     let result = write();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+/// Перемещает подготовленный временный файл на место цели. Unix rename
+/// заменяет цель атомарно; на Windows для того же поведения нужен
+/// `MoveFileExW` с `MOVEFILE_REPLACE_EXISTING` (std::fs::rename цель не
+/// заменяет). Это особенно важно при восстановлении устаревшего токена.
+#[cfg(windows)]
+fn replace_file(tmp: &Path, path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    let from: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: обе строки завершаются нулём и живут до возврата Win32-вызова;
+    // других ссылок на перемещаемые буферы Windows не сохраняет.
+    let result = unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if result == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file(tmp: &Path, path: &Path) -> io::Result<()> {
+    fs::rename(tmp, path)
 }
 
 /// Создаёт файл с правами 0600 на unix (без окна с правами по umask);
@@ -141,6 +175,18 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), token);
         drop(file);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn atomic_write_replaces_existing_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("token");
+        fs::write(&path, b"stale").unwrap();
+
+        atomic_write(&path, b"recovered").unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), b"recovered");
+        assert!(!tmp.path().join("token.tmp").exists());
     }
 
     #[cfg(unix)]

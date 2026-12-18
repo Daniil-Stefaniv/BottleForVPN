@@ -7,12 +7,15 @@
 
 import type {
   BottleEditorDataWire,
+  BottleImportOutcomeWire,
   BottleListRowWire,
   BottlesChangedWire,
   DaemonEventWire,
   DaemonStatsWire,
   EventWire,
+  ProfileImportOutcomeWire,
   SaveBottleArgsWire,
+  UpdateBottleCredentialsWire,
 } from "./ipc";
 
 /** API Rust-стороны GUI (команды из main.rs). */
@@ -31,6 +34,8 @@ export interface GuiApi {
   daemonStats(): Promise<DaemonStatsWire>;
   /** Сохранить логин/пароль бутылки в БД и синхронизировать демону. */
   updateCredentials(id: string, username: string, password: string): Promise<void>;
+  /** Обновить VPN- и RDP-доступ из общей формы; пустой новый пароль сохраняет прежний. */
+  updateBottleCredentials(id: string, args: UpdateBottleCredentialsWire): Promise<void>;
   /** Запись в журнал GUI (коды — из реестра core::events). */
   logEvent(code: string, ctx: Record<string, unknown>): Promise<void>;
   /** Последние события журнала GUI (консоль Диагностики, Task 17). */
@@ -53,6 +58,12 @@ export interface GuiApi {
   getBottle(id: string): Promise<BottleEditorDataWire | null>;
   /** «Создать»/«Сохранить» редактора: БД + синхронизация демону. */
   saveBottle(args: SaveBottleArgsWire): Promise<void>;
+  /** Экспорт всех профилей без VPN/RDP-логинов, паролей и PIN. */
+  exportProfiles(path: string): Promise<number>;
+  /** Импорт; при конфликтах без overwrite только запрашивает подтверждение. */
+  importProfiles(path: string, overwrite: boolean): Promise<ProfileImportOutcomeWire>;
+  /** Импорт текстового VPN-конфига или JSON-профиля в конкретную строку. */
+  importBottle(id: string, path: string, overwrite: boolean): Promise<BottleImportOutcomeWire>;
   /** Удаление из окна редактирования (БД + RemoveProfile демону). */
   deleteBottle(id: string): Promise<void>;
 }

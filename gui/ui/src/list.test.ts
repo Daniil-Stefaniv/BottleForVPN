@@ -179,10 +179,10 @@ describe("rowMeta", () => {
     expect(meta).toBe("OpenVPN · сохранён логин/пароль");
   });
 
-  it("host-бутылка: «host-клиент»", () => {
+  it("host-бутылка: пометка Legacy", () => {
     expect(
       rowMeta(row({ kind: "host", protocol: null, socks5: null }), false),
-    ).toBe("host-клиент");
+    ).toBe("Legacy · host-клиент");
   });
 
   it("причина failed/degraded попадает в мета", () => {

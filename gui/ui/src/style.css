@@ -523,6 +523,38 @@ button.copy {
   margin-top: 0.25rem;
 }
 
+.config-group-title {
+  margin: 0.35rem 0 0.65rem;
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+#e-config-source[hidden] {
+  display: none;
+}
+
+#e-config-required > .field > label::after {
+  content: " *";
+  color: var(--danger);
+}
+
+#e-config-optional {
+  margin-top: 0.9rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0.65rem 0.75rem;
+}
+
+#e-config-optional summary {
+  cursor: pointer;
+  font-size: 0.8rem;
+  font-weight: 500;
+}
+
+#e-config-optional-fields {
+  margin-top: 0.85rem;
+}
+
 .field textarea {
   min-height: 5rem;
   resize: vertical;
@@ -711,7 +743,7 @@ button.copy {
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 1.25rem;
-  max-width: 380px;
+  max-width: 460px;
   width: calc(100% - 2rem);
   background: var(--bg);
   color: var(--fg);
@@ -730,6 +762,21 @@ button.copy {
   margin-top: 0.75rem;
 }
 
+#creds-dialog .creds-section + .creds-section {
+  margin-top: 1rem;
+  padding-top: 0.9rem;
+  border-top: 1px solid var(--border);
+}
+
+#creds-dialog .creds-section h3 {
+  margin: 0;
+  font-size: 0.9rem;
+}
+
+#creds-dialog .creds-section .chk-row {
+  margin-top: 0.75rem;
+}
+
 #creds-error {
   margin-top: 0.75rem;
   padding: 0.55rem 0.8rem;
@@ -745,8 +792,10 @@ button.copy {
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 1.25rem;
-  max-width: 420px;
+  max-width: 480px;
   width: calc(100% - 2rem);
+  max-height: calc(100vh - 2rem);
+  overflow-y: auto;
   background: var(--bg);
   color: var(--fg);
 }
@@ -773,9 +822,33 @@ button.copy {
   margin-top: 0.75rem;
 }
 
-#settings-dialog code {
+#settings-dialog .settings-data-path {
+  width: 100%;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
   font-size: 0.72rem;
-  word-break: break-all;
+  line-height: 1.45;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+#settings-dialog #settings-password-fields {
+  margin-top: 0.75rem;
+}
+
+#settings-dialog .settings-transfer-actions.settings-password-actions {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+#settings-dialog .settings-transfer-actions {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+
+#settings-dialog .settings-transfer-actions button {
+  width: 100%;
 }
 
 #settings-error {
@@ -982,7 +1055,7 @@ button.copy {
 }
 
 /* ── Сетка бутылок (0.3, макет v5) ──────────────────────────────
- * Единая сетка: бутылка · статус · старт/стоп · изменить · логин/пароль.
+ * Единая сетка: бутылка · статус · RDP · старт/стоп · импорт · изменить · логин/пароль.
  * Колонки фиксированной ширины — ровный ритм команд в каждой строке. */
 
 .screen-grid {
@@ -992,7 +1065,7 @@ button.copy {
 
 .grid-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 86px 64px 74px 86px 110px;
+  grid-template-columns: minmax(0, 1fr) 86px 64px 74px 76px 86px 110px;
   gap: 6px;
   align-items: center;
   padding: 0.4rem 0.55rem;

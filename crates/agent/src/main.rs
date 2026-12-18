@@ -13,7 +13,7 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand};
 
 use agent::bottles::Bottles;
-use agent::control::{detect_vm_ip, serve, AgentState, ControlConfig};
+use agent::control::{detect_vm_ip, serve, AgentState, ControlConfig, DEFAULT_CONTROL_PORT};
 use agent::relay_run::{parse_forward_spec, run_relay};
 use agent::token::load_or_create_token;
 use bottle_core::protocol::ForwardPort;
@@ -28,7 +28,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Запустить control-сервер на 0.0.0.0:7777.
+    /// Запустить control-сервер (по умолчанию на 0.0.0.0:7777).
     Serve {
         /// IP аплаенса в сети WSL NAT; по умолчанию определяется
         /// по маршруту по умолчанию. Переопределяется в тестах.
@@ -38,6 +38,10 @@ enum Command {
         /// (процессы, namespaces, tmpfs-каталоги).
         #[arg(long)]
         boot: bool,
+        /// TCP-порт control-сервера. Дополнительные appliance в общей сети
+        /// WSL должны использовать отдельный порт.
+        #[arg(long, default_value_t = DEFAULT_CONTROL_PORT)]
+        control_port: u16,
     },
     /// Запустить relay (SOCKS5 + пробросы) внутри namespace бутылки.
     ///
@@ -58,7 +62,11 @@ async fn main() -> ExitCode {
     init_tracing();
     let cli = Cli::parse();
     let result = match cli.command {
-        Command::Serve { vm_ip, boot } => run_serve(vm_ip, boot).await,
+        Command::Serve {
+            vm_ip,
+            boot,
+            control_port,
+        } => run_serve(vm_ip, boot, control_port).await,
         Command::Relay {
             socks5_port,
             forward,
@@ -86,7 +94,11 @@ fn init_tracing() {
 ///
 /// С `boot` осиротевшие процессы и остатки namespaces прошлых запусков
 /// чинятся перед первым `Up`, после готовности сети WSL.
-async fn run_serve(vm_ip_override: Option<Ipv4Addr>, boot: bool) -> std::io::Result<()> {
+async fn run_serve(
+    vm_ip_override: Option<Ipv4Addr>,
+    boot: bool,
+    control_port: u16,
+) -> std::io::Result<()> {
     let config = ControlConfig::default();
 
     let vm_ip = match vm_ip_override {
@@ -116,5 +128,5 @@ async fn run_serve(vm_ip_override: Option<Ipv4Addr>, boot: bool) -> std::io::Res
     };
     let state = Arc::new(AgentState::new(token, vm_ip, Arc::new(bottles)));
     let shutdown = tokio_util::sync::CancellationToken::new();
-    serve(state, shutdown).await
+    serve(state, shutdown, control_port).await
 }

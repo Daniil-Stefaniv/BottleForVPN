@@ -22,6 +22,7 @@ use rusqlite::Connection;
 
 pub mod bottles;
 pub mod migrate;
+pub mod transfer;
 
 /// Имя файла хранилища.
 pub const VAULT_FILE_NAME: &str = "pogrebok.db";
@@ -31,7 +32,7 @@ pub const VAULT_FILE_NAME: &str = "pogrebok.db";
 const KDF_CHECK: &str = "pogrebok-vault-ok";
 
 /// Версия схемы этой сборки (`meta.schema_version`).
-const SCHEMA_VERSION: &str = "1";
+const SCHEMA_VERSION: &str = "2";
 
 /// Схема хранилища (спека §4).
 const SCHEMA: &str = "
@@ -53,6 +54,12 @@ CREATE TABLE configs (
   config_text TEXT NOT NULL
 );
 CREATE TABLE credentials (
+  bottle_id  TEXT PRIMARY KEY REFERENCES bottles(id) ON DELETE CASCADE,
+  username   TEXT NOT NULL,
+  password   TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE rdp_credentials (
   bottle_id  TEXT PRIMARY KEY REFERENCES bottles(id) ON DELETE CASCADE,
   username   TEXT NOT NULL,
   password   TEXT NOT NULL,
@@ -147,6 +154,7 @@ impl Vault {
         }
         apply_pragmas(&conn)
             .map_err(|e| UnlockError::Corrupt(format!("не удалось настроить хранилище: {e}")))?;
+        migrate_schema(&conn).map_err(UnlockError::Corrupt)?;
         Ok(Vault { conn })
     }
 
@@ -200,6 +208,37 @@ fn escape_password(password: &str) -> String {
 /// Рабочие PRAGMA хранилища (спека §4).
 fn apply_pragmas(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
+}
+
+/// Идемпотентно обновляет схему существующего хранилища. RDP-секреты живут
+/// отдельно от VPN-кредов и никогда не попадают в профили, отправляемые демону.
+fn migrate_schema(conn: &Connection) -> Result<(), String> {
+    let version: String = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("не удалось прочитать версию схемы хранилища: {e}"))?;
+    match version.as_str() {
+        "1" => conn
+            .execute_batch(
+                "BEGIN IMMEDIATE;
+                 CREATE TABLE IF NOT EXISTS rdp_credentials (
+                   bottle_id  TEXT PRIMARY KEY REFERENCES bottles(id) ON DELETE CASCADE,
+                   username   TEXT NOT NULL,
+                   password   TEXT NOT NULL,
+                   updated_at TEXT NOT NULL
+                 );
+                 UPDATE meta SET value = '2' WHERE key = 'schema_version';
+                 COMMIT;",
+            )
+            .map_err(|e| format!("не удалось обновить схему хранилища до версии 2: {e}")),
+        SCHEMA_VERSION => Ok(()),
+        other => Err(format!(
+            "версия схемы хранилища {other} новее поддерживаемой ({SCHEMA_VERSION})"
+        )),
+    }
 }
 
 /// Различает «неверный пароль» и «повреждённый/чужой файл» по ошибке
@@ -353,6 +392,42 @@ mod tests {
         // Открытый движок файл не читает.
         let plain = Connection::open(&path).unwrap();
         assert!(plain.execute_batch("SELECT count(*) FROM meta").is_err());
+    }
+
+    /// Хранилище версии 1 обновляется при обычной разблокировке; повторное
+    /// открытие безопасно, а существующие профили и мета-настройки сохраняются.
+    #[test]
+    fn unlock_migrates_schema_v1_to_v2_idempotently() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(VAULT_FILE_NAME);
+        let vault = Vault::create(&path, "pw").expect("создание");
+        vault.set_meta("ui.tab", "host").expect("настройка");
+        vault
+            .conn
+            .execute_batch(
+                "DROP TABLE rdp_credentials;
+                 UPDATE meta SET value = '1' WHERE key = 'schema_version';",
+            )
+            .expect("подготовка схемы v1");
+        drop(vault);
+
+        let migrated = Vault::unlock(&path, "pw").expect("миграция при unlock");
+        assert_eq!(
+            migrated.get_meta("schema_version").unwrap().as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            migrated.get_meta("ui.tab").unwrap().as_deref(),
+            Some("host")
+        );
+        migrated
+            .conn
+            .query_row("SELECT COUNT(*) FROM rdp_credentials", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("таблица RDP-секретов создана");
+        drop(migrated);
+        Vault::unlock(&path, "pw").expect("повторная миграция идемпотентна");
     }
 
     /// exists: false до создания, true после.

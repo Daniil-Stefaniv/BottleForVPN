@@ -1,4 +1,4 @@
-//! Control-сервер агента: TCP `0.0.0.0:7777`, один клиент за раз.
+//! Control-сервер агента: TCP `0.0.0.0:<control-port>`, один клиент за раз.
 //!
 //! Соединение начинается с handshake `Hello` (версия протокола + токен),
 //! после авторизации диспетчеризуются запросы демона. Кадры —
@@ -35,8 +35,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::bottles::Bottles;
 
-/// Адрес control-сервера: слушаем все интерфейсы аплаенса.
-pub const CONTROL_BIND_ADDR: &str = "0.0.0.0:7777";
+/// Control-порт по умолчанию. Дополнительные appliance в общей сети WSL
+/// должны выбирать собственный порт через CLI `--control-port`.
+pub const DEFAULT_CONTROL_PORT: u16 = 7777;
 
 /// Конфигурация control-сервера.
 #[derive(Debug, Clone)]
@@ -165,9 +166,14 @@ enum ConnEnd {
 
 /// Принимает соединения по одному (план §4.3: один control-клиент),
 /// пока не получен `Shutdown` или не отменён `shutdown` извне.
-pub async fn serve(state: Arc<AgentState>, shutdown: CancellationToken) -> io::Result<()> {
-    let listener = TcpListener::bind(CONTROL_BIND_ADDR).await?;
-    tracing::info!(addr = CONTROL_BIND_ADDR, "control-сервер запущен");
+pub async fn serve(
+    state: Arc<AgentState>,
+    shutdown: CancellationToken,
+    control_port: u16,
+) -> io::Result<()> {
+    let bind_addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, control_port));
+    let listener = TcpListener::bind(bind_addr).await?;
+    tracing::info!(addr = %bind_addr, "control-сервер запущен");
     loop {
         let (stream, peer) = tokio::select! {
             accepted = listener.accept() => accepted?,

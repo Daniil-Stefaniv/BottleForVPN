@@ -37,6 +37,14 @@ pub struct BottleListRow {
     pub has_credentials: bool,
 }
 
+/// Мутация отдельных RDP-кредов в той же транзакции, что и профиль.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RdpCredentialsUpdate {
+    Keep,
+    Set { username: String, password: String },
+    Delete,
+}
+
 impl Vault {
     /// Строки сетки главного окна: профили + протокол + флаг кредов.
     /// Конфиги не читаются (быстрый список, Review Focus #4).
@@ -177,7 +185,29 @@ impl Vault {
     /// Создаёт бутылку (профиль + конфиг + креды одной транзакцией).
     /// Дубль id — понятная ошибка, БД не тронута (Review Focus #5).
     pub fn create_bottle(&self, p: &FullProfile) -> Result<(), String> {
-        if self.get_full(&p.profile.id)?.is_some() {
+        self.store_bottle(p, false, RdpCredentialsUpdate::Keep)
+    }
+
+    /// Обновляет бутылку (профиль + конфиг; креды — только если переданы
+    /// в `p.credentials`: `None` оставляет сохранённые нетронутыми).
+    /// Несуществующий id — ошибка.
+    pub fn update_bottle(&self, p: &FullProfile) -> Result<(), String> {
+        self.store_bottle(p, true, RdpCredentialsUpdate::Keep)
+    }
+
+    /// Атомарно сохраняет профиль и отдельные RDP-креды. VPN `FullProfile`
+    /// остаётся прежним: RDP-пароль не сериализуется и не уходит демону.
+    pub fn store_bottle(
+        &self,
+        p: &FullProfile,
+        is_edit: bool,
+        rdp: RdpCredentialsUpdate,
+    ) -> Result<(), String> {
+        let exists = self.get_full(&p.profile.id)?.is_some();
+        if is_edit && !exists {
+            return Err(format!("бутылка не найдена: {}", p.profile.id));
+        }
+        if !is_edit && exists {
             return Err(format!(
                 "бутылка с id «{}» уже существует — выберите другой id",
                 p.profile.id
@@ -188,24 +218,15 @@ impl Vault {
             .unchecked_transaction()
             .map_err(|e| format!("транзакция не открылась: {e}"))?;
         write_profile(&tx, p)?;
-        tx.commit()
-            .map_err(|e| format!("не удалось сохранить бутылку: {e}"))
-    }
-
-    /// Обновляет бутылку (профиль + конфиг; креды — только если переданы
-    /// в `p.credentials`: `None` оставляет сохранённые нетронутыми).
-    /// Несуществующий id — ошибка.
-    pub fn update_bottle(&self, p: &FullProfile) -> Result<(), String> {
-        if self.get_full(&p.profile.id)?.is_none() {
-            return Err(format!("бутылка не найдена: {}", p.profile.id));
-        }
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(|e| format!("транзакция не открылась: {e}"))?;
-        write_profile(&tx, p)?;
-        tx.commit()
-            .map_err(|e| format!("не удалось обновить бутылку: {e}"))
+        write_rdp_credentials(&tx, &p.profile.id, rdp)?;
+        tx.commit().map_err(|e| {
+            let action = if is_edit {
+                "обновить"
+            } else {
+                "сохранить"
+            };
+            format!("не удалось {action} бутылку: {e}")
+        })
     }
 
     /// Удаляет бутылку; конфиг и креды уходят каскадом.
@@ -253,11 +274,53 @@ impl Vault {
             Err(e) => Err(format!("не удалось прочитать креды {id}: {e}")),
         }
     }
+
+    /// Отдельные учётные данные RDP; вызывается только GUI для редактора и
+    /// запуска MSTSC. В `get_full`/`all_full` эти значения намеренно не входят.
+    pub fn get_rdp_credentials(&self, id: &str) -> Result<Option<(String, String)>, String> {
+        match self.conn.query_row(
+            "SELECT username, password FROM rdp_credentials WHERE bottle_id = ?1",
+            [id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        ) {
+            Ok(pair) => Ok(Some(pair)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(format!("не удалось прочитать RDP-креды {id}: {e}")),
+        }
+    }
+}
+
+fn write_rdp_credentials(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    update: RdpCredentialsUpdate,
+) -> Result<(), String> {
+    match update {
+        RdpCredentialsUpdate::Keep => Ok(()),
+        RdpCredentialsUpdate::Set { username, password } => {
+            tx.execute(
+                "INSERT INTO rdp_credentials (bottle_id, username, password, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (bottle_id) DO UPDATE SET
+                    username = excluded.username,
+                    password = excluded.password,
+                    updated_at = excluded.updated_at",
+                rusqlite::params![id, username, password, super::now_utc()],
+            )
+            .map_err(|e| format!("не удалось сохранить RDP-креды: {e}"))?;
+            Ok(())
+        }
+        RdpCredentialsUpdate::Delete => {
+            tx.execute("DELETE FROM rdp_credentials WHERE bottle_id = ?1", [id])
+                .map_err(|e| format!("не удалось удалить RDP-креды: {e}"))?;
+            Ok(())
+        }
+    }
 }
 
 /// Записывает профиль + конфиг + креды внутри открытой транзакции
 /// (create и update — один и тот же upsert-путь).
-fn write_profile(tx: &rusqlite::Transaction<'_>, p: &FullProfile) -> Result<(), String> {
+pub(super) fn write_profile(tx: &rusqlite::Transaction<'_>, p: &FullProfile) -> Result<(), String> {
     let profile = &p.profile;
     let kind = kind_str(profile.kind);
     let vpn_json =
@@ -553,6 +616,44 @@ mod tests {
             .update_bottle(&env_full("ghost"))
             .unwrap_err()
             .contains("не найдена"));
+    }
+
+    /// RDP-секреты хранятся отдельно: FullProfile и синхронизация демона их
+    /// не содержат, Keep сохраняет запись, Delete удаляет в транзакции профиля.
+    #[test]
+    fn rdp_credentials_round_trip_without_entering_full_profile() {
+        let (_tmp, vault) = vault();
+        let profile = host_full("corp");
+        vault
+            .store_bottle(
+                &profile,
+                false,
+                RdpCredentialsUpdate::Set {
+                    username: "DOMAIN\\user".to_string(),
+                    password: "rdp-test-password".to_string(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            vault.get_rdp_credentials("corp").unwrap(),
+            Some(("DOMAIN\\user".to_string(), "rdp-test-password".to_string()))
+        );
+        let full = vault.get_full("corp").unwrap().unwrap();
+        assert!(full.credentials.is_none());
+        assert!(!serde_json::to_string(&full)
+            .unwrap()
+            .contains("rdp-test-password"));
+
+        let mut renamed = profile.clone();
+        renamed.profile.name = "Новое имя".to_string();
+        vault
+            .store_bottle(&renamed, true, RdpCredentialsUpdate::Keep)
+            .unwrap();
+        assert!(vault.get_rdp_credentials("corp").unwrap().is_some());
+        vault
+            .store_bottle(&renamed, true, RdpCredentialsUpdate::Delete)
+            .unwrap();
+        assert!(vault.get_rdp_credentials("corp").unwrap().is_none());
     }
 
     /// set_credentials: upsert поверх существующих; отдельное чтение.
