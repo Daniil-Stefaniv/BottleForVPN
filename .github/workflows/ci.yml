@@ -60,10 +60,12 @@ jobs:
         shell: pwsh
         run: |
           if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
-            dotnet tool install --global wix
+            dotnet tool install --global wix --version "6.0.*"
             if ($LASTEXITCODE -ne 0) { throw 'не удалось установить WiX' }
           }
+          New-Item -ItemType Directory -Force target/release | Out-Null
           New-Item -ItemType File -Force pogrebok-rootfs.tar.gz, pogrebok-gui.exe | Out-Null
+          New-Item -ItemType File -Force target/release/pogrebok.exe, target/release/pogrebok-daemon.exe, target/release/pogrebok-svc.exe | Out-Null
           wix build -arch x64 `
             -d ProductVersion=0.0.0-smoke `
             -d BuildDir="$((Resolve-Path target/release/).Path)\" `
