@@ -9,7 +9,7 @@
 //! [default ns: хост]            [ns t-ovpn-srv]            [ns bottle-t-ovpn]
 //!  p<idx> 10.77.idx.1 ←veth→    t-ovpn-s 10.77.253.1/30 ←veth→ b<idx> 10.77.idx.2
 //!  t-ovpn-h 10.77.253.2/30 ←────┘  openvpn tun-srv           openvpn tun0
-//!  мост 0.0.0.0:49220              10.99.3.1, echo           10.99.3.2
+//!  SOCKS5-мост (порт выбирает ОС)    10.99.3.1, echo           10.99.3.2
 //! ```
 //!
 //! Статический ключ (`openvpn --genkey secret`) кладётся в общий tmpfs
@@ -28,7 +28,7 @@
 
 use std::future::Future;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener as StdTcpListener};
 use std::os::fd::AsRawFd as _;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -61,9 +61,8 @@ const TUN_CLI_ADDR: Ipv4Addr = Ipv4Addr::new(10, 99, 3, 2);
 const SRV_TUN: &str = "tun-srv";
 /// Порт UDP OpenVPN-сервера в srv.
 const OVPN_PORT: u16 = 1194;
-/// Порт SOCKS5-моста бутылки в default namespace (продолжение нумерации:
-/// 49200 netns_lifecycle, 49201 wg_handshake, 49210/49211 bottles_e2e).
-const SOCKS5_PORT: u16 = 49220;
+/// Порт SOCKS5-моста выделяется динамически: на общем CI-раннере
+/// любой заранее выбранный номер может быть уже занят другим процессом.
 /// Статический ключ OpenVPN: общий tmpfs, файл читают обе стороны
 /// в разных namespaces.
 const KEY_FILE: &str = "/tmp/bottle-ovpn-e2e-static.key";
@@ -198,14 +197,16 @@ async fn openvpn_static_key_tunnel_and_socks5_over_it() {
     // (5) Бутылка через публичное API: протокол OpenVpn, статический ключ
     // из общего tmpfs. `dev` в конфиге не задаётся — агент поднимает
     // tun0 сам (`--dev tun0 --dev-type tun`), конфиг задаёт только
-    // endpoint/адресацию/ключ.
+    // endpoint/адресацию/ключ. Порт моста не хардкодим: на GitHub-раннере
+    // фиксированный 49220 иногда уже занят сторонним процессом.
+    let socks5_port = available_socks5_port();
     let bottles = Bottles::new();
     let args = UpArgs {
         id: ID.to_string(),
         protocol: TunnelProtocol::OpenVpn,
         config: client_config(),
         dns: None,
-        socks5_port: SOCKS5_PORT,
+        socks5_port,
         forwards: Vec::new(),
         instance: INSTANCE,
         username: None,
@@ -237,9 +238,9 @@ async fn openvpn_static_key_tunnel_and_socks5_over_it() {
         "на tun0 нет адреса {TUN_CLI_ADDR}: {tun0}"
     );
 
-    // (6) Сквозной путь: SOCKS5 CONNECT через мост 49220 → relay →
-    // tun0 → tun-srv → echo.
-    socks5_connect_echo_with_retry(SOCKS5_PORT, echo_addr).await;
+    // (6) Сквозной путь: SOCKS5 CONNECT через динамически выбранный мост
+    // → relay → tun0 → tun-srv → echo.
+    socks5_connect_echo_with_retry(socks5_port, echo_addr).await;
 
     // (7) Down своего поколения → Ok; namespace и tmpfs-каталог разобраны.
     let reply = bottles.down(ID, INSTANCE).await;
@@ -259,6 +260,18 @@ async fn openvpn_static_key_tunnel_and_socks5_over_it() {
     let _ = Command::new("ip").args(["netns", "del", NS_SRV]).status();
     let _ = Command::new("ip").args(["link", "del", VETH_HOST]).status();
     let _ = std::fs::remove_file(KEY_FILE);
+}
+
+/// Возвращает свободный на момент проверки loopback TCP-порт для моста.
+/// Слушатель живёт до конца функции, поэтому ОС не выдаст тот же номер
+/// повторно внутри этой проверки; сразу после её завершения порт передаётся
+/// агенту. Это стандартный компромисс для `bind`, у которого нет API
+/// «передать уже открытый слушатель».
+fn available_socks5_port() -> u16 {
+    StdTcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+        .and_then(|listener| listener.local_addr())
+        .expect("выделить свободный SOCKS5-порт для OpenVPN-стенда")
+        .port()
 }
 
 /// Клиентский конфиг OpenVPN: endpoint — адрес srv-конца veth
