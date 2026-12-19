@@ -118,7 +118,13 @@ pub fn route_ps_args(
             ]);
         }
         RouteCmd::List => {
-            args.extend(["-ErrorAction".to_string(), "SilentlyContinue".to_string()]);
+            args.extend([
+                "-ErrorAction".to_string(),
+                "SilentlyContinue".to_string(),
+                ";".to_string(),
+                "exit".to_string(),
+                "0".to_string(),
+            ]);
         }
     }
     if matches!(cmd, RouteCmd::Del) {
@@ -691,6 +697,9 @@ mod tests {
                 "'203.0.113.77/32'",
                 "-ErrorAction",
                 "SilentlyContinue",
+                ";",
+                "exit",
+                "0",
             ])
         );
         assert_eq!(
@@ -701,6 +710,9 @@ mod tests {
                 "'2001:db8::10/128'",
                 "-ErrorAction",
                 "SilentlyContinue",
+                ";",
+                "exit",
+                "0",
             ])
         );
     }
@@ -724,6 +736,9 @@ mod tests {
                 "'Ethernet'",
                 "-ErrorAction",
                 "SilentlyContinue",
+                ";",
+                "exit",
+                "0",
             ])
         );
     }

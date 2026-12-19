@@ -36,6 +36,8 @@ tokio-stream = "0.1"
 getrandom = "0.3"
 tracing = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "net", "io-util"] }
+
+[target.'cfg(windows)'.dependencies]
 # RDP: Credential Manager и UI Automation штатного MSTSC (только Windows).
 windows = { version = "0.62.2", features = [
   "Win32_Foundation",
