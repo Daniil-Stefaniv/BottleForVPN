@@ -1,5 +1,5 @@
 // Тесты каркаса приложения 0.3: список из БД работает без демона,
-// общий список содержит Linux- и legacy-профили, статусы — push-события + watchdog,
+// статусы — push-события + watchdog,
 // командная панель (запуск/остановка демона, консоль), диалог
 // «Логин и пароль». Мост GuiApi подменяется заглушкой (setGuiApi);
 // модули перезагружаются в каждом тесте — состояние каркаса чистое.
@@ -22,13 +22,6 @@ const ROWS: BottleListRowWire[] = [
     kind: "env",
     protocol: "openvpn",
     has_credentials: true,
-  },
-  {
-    id: "legacy-ac",
-    name: "Legacy AnyConnect",
-    kind: "host",
-    protocol: null,
-    has_credentials: false,
   },
 ];
 
@@ -54,6 +47,7 @@ const HTML = `
       <button class="tab" data-screen="doctor">Диагностика</button>
     </nav>
     <button id="create-open" type="button">+ Создать бутылку</button>
+    <button id="import-bottle-open" type="button">Импорт бутылки</button>
     <button id="settings-open" type="button">Настройки</button>
   </header>
   <section id="screen-bottles" class="screen screen-grid">
@@ -125,6 +119,16 @@ const HTML = `
       <button type="button" id="creds-cancel">Отмена</button>
     </form>
   </dialog>
+  <dialog id="otp-dialog">
+    <form id="otp-form">
+      <span id="otp-bottle-id"></span>
+      <p id="otp-prompt"></p>
+      <input id="otp-code" type="password" />
+      <p id="otp-error" hidden></p>
+      <button type="submit" id="otp-submit">Передать код</button>
+      <button type="button" id="otp-cancel">Отменить подключение</button>
+    </form>
+  </dialog>
 </main>`;
 
 function editorData(id: string): BottleEditorDataWire {
@@ -153,9 +157,13 @@ function makeGuiApi(overrides: Partial<GuiApi> = {}): GuiApi {
     daemonConnect: vi.fn(async () => {}),
     startBottle: vi.fn(async () => {}),
     stopBottle: vi.fn(async () => {}),
+    submitOtp: vi.fn(async () => {}),
+    cancelOtp: vi.fn(async () => {}),
     launchRdp: vi.fn(async () => {}),
     stopDaemon: vi.fn(async () => {}),
     daemonStats: vi.fn(async () => ({ ...STATS })),
+    doctor: vi.fn(async () => []),
+    upgradeAppliance: vi.fn(async () => ({ previous: "4", current: "5" })),
     guiLogRecent: vi.fn(async () => []),
     logsDir: vi.fn(async () => "/tmp/pogrebok-logs"),
     changePassword: vi.fn(async () => null),
@@ -170,7 +178,9 @@ function makeGuiApi(overrides: Partial<GuiApi> = {}): GuiApi {
     getBottle: vi.fn(async (id: string) => editorData(id)),
     saveBottle: vi.fn(async () => {}),
     exportProfiles: vi.fn(async () => 0),
+    exportBottle: vi.fn(async () => {}),
     importProfiles: vi.fn(async () => ({ created: 0, updated: 0, requires_confirmation: false, conflicts: [] })),
+    importNewBottle: vi.fn(async () => "office-c"),
     importBottle: vi.fn(async () => ({ kind: "config" as const, updated: 1, requires_confirmation: false, description: "текстовый VPN-конфиг" })),
     deleteBottle: vi.fn(async () => {}),
     ...overrides,
@@ -219,7 +229,7 @@ describe("главное окно 0.3", () => {
     app.mountApp({ once: true });
 
     await until(() => {
-      expect(gridIds().sort()).toEqual(["legacy-ac", "office-a", "office-b"]);
+      expect(gridIds().sort()).toEqual(["office-a", "office-b"]);
     });
     // Мета-строка честно сообщает, что демон выключен (пункт 6: список
     // показывается и без демона).
@@ -257,23 +267,10 @@ describe("главное окно 0.3", () => {
       expect(
         document.querySelector<HTMLButtonElement>('[data-screen="env"]')
           ?.textContent,
-      ).toBe("Бутылки · 3");
+      ).toBe("Бутылки · 2");
     });
     expect(document.querySelector('[data-screen="host"]')).toBeNull();
-    expect(gridIds().sort()).toEqual(["legacy-ac", "office-a", "office-b"]);
-  });
-
-  it("существующий host-профиль остаётся в списке с пометкой Legacy", async () => {
-    const { app, backend } = await boot();
-    backend.setGuiApi(makeGuiApi());
-    app.mountApp({ once: true });
-
-    await until(() => {
-      expect(gridIds()).toHaveLength(3);
-    });
-    expect(gridRow("legacy-ac")?.querySelector(".grid-meta")?.textContent).toContain(
-      "Legacy · host-клиент",
-    );
+    expect(gridIds().sort()).toEqual(["office-a", "office-b"]);
   });
 
   it("StateChanged обновляет строку и счётчик активных в панели", async () => {
@@ -281,7 +278,7 @@ describe("главное окно 0.3", () => {
     backend.setGuiApi(makeGuiApi());
     app.mountApp({ once: true });
     await until(() => {
-      expect(gridIds()).toHaveLength(3);
+      expect(gridIds()).toHaveLength(2);
     });
 
     app.handleDaemonEvent({
@@ -321,13 +318,13 @@ describe("главное окно 0.3", () => {
     );
   });
 
-  it("кнопка RDP передаёт в Rust id и актуальный порт из StateChanged", async () => {
+  it("RDP после запуска остаётся активной до остановки бутылки", async () => {
     const { app, backend } = await boot();
     const api = makeGuiApi();
     backend.setGuiApi(api);
     app.mountApp({ once: true });
     await until(() => {
-      expect(gridIds()).toHaveLength(3);
+      expect(gridIds()).toHaveLength(2);
     });
 
     app.handleDaemonEvent({
@@ -339,12 +336,26 @@ describe("главное окно 0.3", () => {
         forwards: [{ port: 59132, target: "10.10.20.3:54321" }],
       },
     });
-    gridRow("office-a")
-      ?.querySelector<HTMLButtonElement>("[data-role=rdp]")
-      ?.click();
+    const rdp = () => gridRow("office-a")?.querySelector<HTMLButtonElement>("[data-role=rdp]");
+    expect(rdp()?.classList.contains("rdp-active")).toBe(false);
+    rdp()?.click();
     await until(() => {
       expect(api.launchRdp).toHaveBeenCalledWith("office-a", 59132);
+      expect(rdp()?.classList.contains("rdp-active")).toBe(true);
+      expect(rdp()?.getAttribute("aria-pressed")).toBe("true");
     });
+
+    app.handleDaemonEvent({
+      StateChanged: {
+        id: "office-a",
+        state: "stopped",
+        detail: null,
+        socks5: null,
+        forwards: [],
+      },
+    });
+    expect(rdp()?.classList.contains("rdp-active")).toBe(false);
+    expect(rdp()?.getAttribute("aria-pressed")).toBe("false");
   });
 
   it("разрыв event-соединения гасит сетку до переподключения", async () => {
@@ -352,7 +363,7 @@ describe("главное окно 0.3", () => {
     backend.setGuiApi(makeGuiApi());
     app.mountApp({ once: true });
     await until(() => {
-      expect(gridIds()).toHaveLength(3);
+      expect(gridIds()).toHaveLength(2);
     });
     app.handleDaemonEvent({
       StateChanged: {
@@ -375,6 +386,21 @@ describe("главное окно 0.3", () => {
     );
   });
 
+  it("разрыв event-соединения закрывает устаревший OTP-диалог", async () => {
+    const { app, backend } = await boot();
+    backend.setGuiApi(makeGuiApi());
+    app.mountApp({ once: true });
+    app.handleDaemonEvent({
+      OtpRequested: { id: "office-a", request_id: 7, prompt: "Код" },
+    });
+    expect(document.querySelector<HTMLDialogElement>("#otp-dialog")?.open).toBe(true);
+
+    app.handleDaemonDisconnected();
+
+    expect(document.querySelector<HTMLDialogElement>("#otp-dialog")?.open).toBe(false);
+    expect(document.querySelector<HTMLInputElement>("#otp-code")?.value).toBe("");
+  });
+
   it("watchdog: отказ stats → down; восстановление → повторный connect", async () => {
     const { app, backend } = await boot();
     const api = makeGuiApi({
@@ -385,7 +411,7 @@ describe("главное окно 0.3", () => {
     backend.setGuiApi(api);
     app.mountApp({ once: true });
     await until(() => {
-      expect(gridIds()).toHaveLength(3);
+      expect(gridIds()).toHaveLength(2);
     });
 
     await app.daemonWatchdog();
@@ -395,6 +421,171 @@ describe("главное окно 0.3", () => {
     expect(app.isDaemonDownNow()).toBe(false);
     // 1 раз при монтировании + 1 раз при восстановлении watchdog'ом.
     expect(api.daemonConnect).toHaveBeenCalledTimes(2);
+  });
+
+  it("совместимый апплаенс не переустанавливается при запуске GUI", async () => {
+    const { app, backend } = await boot();
+    const api = makeGuiApi();
+    backend.setGuiApi(api);
+    app.mountApp({ once: true });
+
+    await until(() => {
+      expect(api.doctor).toHaveBeenCalledTimes(1);
+    });
+    expect(api.upgradeAppliance).not.toHaveBeenCalled();
+    expect(api.stopBottle).not.toHaveBeenCalled();
+  });
+
+  it("несовместимость при подключении: активная бутылка останавливается, апплаенс обновляется, бутылка восстанавливается", async () => {
+    const { app, backend } = await boot();
+    const events: string[] = [];
+    const api = makeGuiApi({
+      daemonConnect: vi.fn(async () => {
+        // Event-снимок демона должен попасть в кэш до решения об upgrade.
+        app.handleDaemonEvent({
+          StateChanged: {
+            id: "office-a",
+            state: "up",
+            detail: null,
+            socks5: 55123,
+            forwards: [],
+          },
+        });
+      }),
+      doctor: vi.fn()
+        .mockResolvedValueOnce([{
+          code: "appliance",
+          status: "Fail" as const,
+          detail: "Апплайенс несовместим — выполните обновление",
+        }])
+        .mockResolvedValueOnce([]),
+      stopBottle: vi.fn(async (id: string) => {
+        events.push(`stop:${id}`);
+      }),
+      upgradeAppliance: vi.fn(async (force: boolean) => {
+        events.push(`upgrade:${force}`);
+        return { previous: "4", current: "5" };
+      }),
+      startBottle: vi.fn(async (id: string) => {
+        events.push(`start:${id}`);
+      }),
+    });
+    backend.setGuiApi(api);
+    app.mountApp({ once: true });
+
+    await until(() => {
+      expect(api.startBottle).toHaveBeenCalledWith("office-a");
+    });
+    expect(api.upgradeAppliance).toHaveBeenCalledWith(false);
+    expect(events).toEqual([
+      "stop:office-a",
+      "upgrade:false",
+      "start:office-a",
+    ]);
+  });
+
+  it("несовместимость при ручном старте: обновление без force, восстановление активных и повтор исходного старта", async () => {
+    const { app, backend } = await boot();
+    const events: string[] = [];
+    let targetAttempts = 0;
+    const api = makeGuiApi({
+      startBottle: vi.fn(async (id: string) => {
+        events.push(`start:${id}`);
+        if (id === "office-b") {
+          targetAttempts += 1;
+          if (targetAttempts === 1) {
+            throw new Error("Апплайенс несовместим — выполните обновление");
+          }
+        }
+      }),
+      stopBottle: vi.fn(async (id: string) => {
+        events.push(`stop:${id}`);
+      }),
+      upgradeAppliance: vi.fn(async (force: boolean) => {
+        events.push(`upgrade:${force}`);
+        return { previous: "4", current: "5" };
+      }),
+    });
+    backend.setGuiApi(api);
+    app.mountApp({ once: true });
+    await until(() => expect(gridIds()).toHaveLength(2));
+    app.handleDaemonEvent({
+      StateChanged: {
+        id: "office-a",
+        state: "up",
+        detail: null,
+        socks5: 55123,
+        forwards: [],
+      },
+    });
+
+    await app.performBottleAction("office-b", "start");
+
+    expect(events).toEqual([
+      "start:office-b",
+      "stop:office-a",
+      "upgrade:false",
+      "start:office-a",
+      "start:office-b",
+    ]);
+    expect(targetAttempts).toBe(2);
+  });
+
+  it("ошибка остановки прерывает автообновление до переимпорта", async () => {
+    const { app, backend } = await boot();
+    const api = makeGuiApi({
+      daemonConnect: vi.fn(async () => {
+        app.handleDaemonEvent({
+          StateChanged: {
+            id: "office-a",
+            state: "up",
+            detail: null,
+            socks5: 55123,
+            forwards: [],
+          },
+        });
+      }),
+      doctor: vi.fn(async () => [{
+        code: "appliance",
+        status: "Fail" as const,
+        detail: "Апплайенс несовместим",
+      }]),
+      stopBottle: vi.fn(async () => {
+        throw new Error("слушатель не освобождён");
+      }),
+    });
+    backend.setGuiApi(api);
+    app.mountApp({ once: true });
+
+    await until(() => {
+      expect(document.querySelector("#toast")?.textContent).toContain(
+        "не удалось остановить бутылку office-a",
+      );
+    });
+    expect(api.upgradeAppliance).not.toHaveBeenCalled();
+    expect(api.startBottle).not.toHaveBeenCalled();
+  });
+
+  it("повторная несовместимость после обновления даёт ошибку без бесконечного цикла", async () => {
+    const { app, backend } = await boot();
+    const api = makeGuiApi({
+      doctor: vi.fn(async () => [{
+        code: "appliance",
+        status: "Fail" as const,
+        detail: "Апплайенс несовместим",
+      }]),
+    });
+    backend.setGuiApi(api);
+    app.mountApp({ once: true });
+
+    await until(() => {
+      expect(document.querySelector("#toast")?.textContent).toContain(
+        "после обновления апплаенс всё ещё несовместим",
+      );
+    });
+    expect(api.upgradeAppliance).toHaveBeenCalledTimes(1);
+    expect(api.upgradeAppliance).toHaveBeenCalledWith(false);
+    expect(api.startBottle).not.toHaveBeenCalled();
   });
 
   it("старт/стоп идут через мост; ошибка демона — тостом дословно", async () => {
@@ -407,7 +598,7 @@ describe("главное окно 0.3", () => {
     backend.setGuiApi(api);
     app.mountApp({ once: true });
     await until(() => {
-      expect(gridIds()).toHaveLength(3);
+      expect(gridIds()).toHaveLength(2);
     });
 
     await app.performBottleAction("office-a", "start");
@@ -421,8 +612,8 @@ describe("главное окно 0.3", () => {
     expect(document.querySelectorAll("#toast .toast-action")).toHaveLength(0);
   });
 
-  it("«токен утерян»: тост с кнопкой «Сбросить аплаенс», клик — upgrade --force", async () => {
-    const { app, backend, ipc } = await boot();
+  it("«токен утерян»: тост с кнопкой «Сбросить аплаенс», клик — подтверждённый force через GUI", async () => {
+    const { app, backend } = await boot();
     const api = makeGuiApi({
       startBottle: vi.fn(async () => {
         throw new Error(
@@ -431,25 +622,10 @@ describe("главное окно 0.3", () => {
       }),
     });
     backend.setGuiApi(api);
-    const invoker = vi.fn(async (args: string[]) => {
-      if (args.includes("upgrade")) {
-        return {
-          stdout: JSON.stringify({
-            Upgraded: { previous: "0.3.0", current: "0.3.1" },
-          }),
-          code: 0,
-        };
-      }
-      return {
-        stdout: JSON.stringify({ DoctorReport: { items: [] } }),
-        code: 0,
-      };
-    });
-    ipc.setBottleInvoker(invoker);
     app.setConfirmAction(() => true);
     app.mountApp({ once: true });
     await until(() => {
-      expect(gridIds()).toHaveLength(3);
+      expect(gridIds()).toHaveLength(2);
     });
 
     await app.performBottleAction("office-a", "start");
@@ -460,12 +636,12 @@ describe("главное окно 0.3", () => {
 
     fix?.click();
     await until(() => {
-      expect(invoker).toHaveBeenCalledWith(["--json", "upgrade", "--force"]);
+      expect(api.upgradeAppliance).toHaveBeenCalledWith(true);
     });
     // Тост ошибки скрыт кликом, результат — успешным тостом.
     await until(() => {
       expect(document.querySelector("#toast")?.textContent).toContain(
-        "Аплаенс обновлён",
+        "Апплаенс обновлён",
       );
     });
   });
@@ -482,7 +658,7 @@ describe("главное окно 0.3", () => {
     backend.setGuiApi(api);
     app.mountApp({ once: true });
     await until(() => {
-      expect(gridIds()).toHaveLength(3);
+      expect(gridIds()).toHaveLength(2);
     });
 
     await app.performBottleAction("office-b", "start");
@@ -536,7 +712,7 @@ describe("главное окно 0.3", () => {
     backend.setGuiApi(api);
     app.mountApp({ once: true });
     await until(() => {
-      expect(gridIds()).toHaveLength(3);
+      expect(gridIds()).toHaveLength(2);
     });
 
     // Кнопка активна только у openvpn-бутылки.
@@ -586,7 +762,7 @@ describe("главное окно 0.3", () => {
     const api = makeGuiApi();
     backend.setGuiApi(api);
     app.mountApp({ once: true });
-    await until(() => expect(gridIds()).toHaveLength(3));
+    await until(() => expect(gridIds()).toHaveLength(2));
 
     const button = gridRow("office-a")?.querySelector<HTMLButtonElement>("[data-role=creds]");
     expect(button?.disabled).toBe(false);
@@ -670,7 +846,7 @@ describe("главное окно 0.3", () => {
     app.setConfirmAction(() => true);
     app.mountApp({ once: true });
     await until(() => {
-      expect(gridIds()).toHaveLength(3);
+      expect(gridIds()).toHaveLength(2);
     });
 
     document.querySelector<HTMLButtonElement>("#cmd-daemon-stop")?.click();
@@ -693,7 +869,7 @@ describe("главное окно 0.3", () => {
     }));
     app.mountApp({ once: true });
     await until(() => {
-      expect(gridIds()).toHaveLength(3);
+      expect(gridIds()).toHaveLength(2);
     });
 
     document.querySelector<HTMLButtonElement>("#cmd-console")?.click();
@@ -720,7 +896,7 @@ describe("главное окно 0.3", () => {
     }));
     app.mountApp({ once: true });
     await until(() => {
-      expect(gridIds()).toHaveLength(3);
+      expect(gridIds()).toHaveLength(2);
     });
 
     document
@@ -750,7 +926,7 @@ describe("главное окно 0.3", () => {
     backend.setGuiApi(api);
     app.mountApp({ once: true });
     await until(() => {
-      expect(gridIds()).toHaveLength(3);
+      expect(gridIds()).toHaveLength(2);
     });
 
     document.dispatchEvent(
@@ -773,7 +949,7 @@ describe("главное окно 0.3", () => {
 
   it("вкладка восстанавливается из ui.tab и сохраняется при переключении", async () => {
     const { app, backend } = await boot();
-    const store: Record<string, string> = { "ui.tab": "host" };
+    const store: Record<string, string> = { "ui.tab": "doctor" };
     const api = makeGuiApi({
       getSetting: vi.fn(async (key: string) => store[key] ?? null),
       setSetting: vi.fn(async (key: string, value: string) => {
@@ -783,17 +959,17 @@ describe("главное окно 0.3", () => {
     backend.setGuiApi(api);
     app.mountApp({ once: true });
 
-    // Сохранённый host из старой версии переводится на общий список.
     await until(() => {
-      expect(gridIds()).toHaveLength(3);
-      expect(store["ui.tab"]).toBe("env");
+      expect(gridIds()).toHaveLength(2);
+      expect(
+        document
+          .querySelector<HTMLButtonElement>('[data-screen="doctor"]')
+          ?.classList.contains("active"),
+      ).toBe(true);
     });
-    expect(
-      document
-        .querySelector<HTMLButtonElement>('[data-screen="env"]')
-        ?.classList.contains("active"),
-    ).toBe(true);
-    expect(document.querySelector('[data-screen="host"]')).toBeNull();
+    expect(store["ui.tab"]).toBe("doctor");
+    document.querySelector<HTMLButtonElement>('[data-screen="env"]')?.click();
+    expect(store["ui.tab"]).toBe("env");
   });
 
   it("ошибка БД при list — тостом, сетка пустая", async () => {
@@ -823,7 +999,7 @@ describe("главное окно 0.3", () => {
     backend.setGuiApi(api);
     app.mountApp({ once: true });
     await until(() => {
-      expect(gridIds()).toHaveLength(3);
+      expect(gridIds()).toHaveLength(2);
     });
 
     document.querySelector<HTMLButtonElement>("#create-open")?.click();
@@ -862,7 +1038,7 @@ describe("главное окно 0.3", () => {
     backend.setGuiApi(api);
     app.mountApp({ once: true });
     await until(() => {
-      expect(gridIds()).toHaveLength(3);
+      expect(gridIds()).toHaveLength(2);
     });
     const callsBefore = (api.listBottles as ReturnType<typeof vi.fn>).mock
       .calls.length;
@@ -897,7 +1073,7 @@ describe("главное окно 0.3", () => {
     });
     app.mountApp({ once: true });
     await until(() => {
-      expect(gridIds()).toHaveLength(3);
+      expect(gridIds()).toHaveLength(2);
     });
 
     document.querySelector<HTMLButtonElement>("#settings-profiles-import")?.click();
@@ -927,7 +1103,7 @@ describe("главное окно 0.3", () => {
     });
     app.mountApp({ once: true });
     await until(() => {
-      expect(gridIds()).toHaveLength(3);
+      expect(gridIds()).toHaveLength(2);
     });
 
     document.querySelector<HTMLButtonElement>("#settings-profiles-import")?.click();
@@ -937,6 +1113,77 @@ describe("главное окно 0.3", () => {
       );
     });
     expect(importProfiles).toHaveBeenNthCalledWith(2, "C:\\transfer\\profiles.json", true);
+  });
+
+  it("кнопка «Экспорт» в строке сохраняет выбранную бутылку в отдельный JSON", async () => {
+    const { app, backend } = await boot();
+    const exportBottle = vi.fn(async () => {});
+    backend.setGuiApi(makeGuiApi({ exportBottle }));
+    app.setConfirmAction(() => true);
+    app.setProfileTransferHost({
+      pickExport: async () => null,
+      pickBottleExport: async (id) => `C:\\transfer\\${id}.json`,
+      pickImport: async () => null,
+    });
+    app.mountApp({ once: true });
+    await until(() => {
+      expect(gridIds()).toHaveLength(2);
+    });
+
+    document
+      .querySelector<HTMLButtonElement>("[data-bottle-id=office-a] [data-role=export]")
+      ?.click();
+    await until(() => {
+      expect(document.querySelector("#toast")?.textContent).toContain(
+        "Бутылка office-a экспортирована",
+      );
+    });
+    expect(exportBottle).toHaveBeenCalledWith(
+      "office-a",
+      "C:\\transfer\\office-a.json",
+    );
+  });
+
+  it("кнопка «Импорт бутылки» создаёт новый профиль из выбранного JSON", async () => {
+    const { app, backend } = await boot();
+    const importNewBottle = vi.fn(async () => "office-c");
+    backend.setGuiApi(makeGuiApi({ importNewBottle }));
+    app.setProfileTransferHost({
+      pickExport: async () => null,
+      pickImport: async () => null,
+      pickNewBottleImport: async () => "C:\\transfer\\office-c.json",
+    });
+    app.mountApp({ once: true });
+    await until(() => {
+      expect(gridIds()).toHaveLength(2);
+    });
+
+    document.querySelector<HTMLButtonElement>("#import-bottle-open")?.click();
+    await until(() => {
+      expect(document.querySelector("#toast")?.textContent).toContain(
+        "Бутылка office-c импортирована",
+      );
+    });
+    expect(importNewBottle).toHaveBeenCalledWith("C:\\transfer\\office-c.json");
+  });
+
+  it("импорт новой бутылки не вызывает команду при отмене выбора файла", async () => {
+    const { app, backend } = await boot();
+    const importNewBottle = vi.fn(async () => "office-c");
+    backend.setGuiApi(makeGuiApi({ importNewBottle }));
+    app.setProfileTransferHost({
+      pickExport: async () => null,
+      pickImport: async () => null,
+      pickNewBottleImport: async () => null,
+    });
+    app.mountApp({ once: true });
+    await until(() => {
+      expect(gridIds()).toHaveLength(2);
+    });
+
+    document.querySelector<HTMLButtonElement>("#import-bottle-open")?.click();
+    await app.performNewBottleImport();
+    expect(importNewBottle).not.toHaveBeenCalled();
   });
 
   it("построчный импорт не записывает файл при отмене предпросмотра", async () => {

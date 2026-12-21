@@ -11,14 +11,21 @@ import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import {
   activeBottleIds,
+  daemonWatchdog,
   handleDaemonDisconnected,
   handleDaemonEvent,
   mountApp,
+  onDaemonStop,
+  onStartDaemon,
+  openLogsDirectory,
   performBottleAction,
+  performRdpLaunch,
+  refreshBottles,
   setDaemonApi,
   setProfileTransferHost,
   setRevealInDir,
   setRowsNotifier,
+  switchScreen,
 } from "./app";
 import {
   dispatchBottlesChanged,
@@ -64,12 +71,26 @@ setProfileTransferHost({
     defaultPath: "pogrebok-profiles.json",
     filters: [{ name: "Перенос профилей Погребка", extensions: ["json"] }],
   }),
+  pickBottleExport: (id) => save({
+    title: `Экспорт бутылки ${id}`,
+    defaultPath: `pogrebok-${id}.json`,
+    filters: [{ name: "Один профиль Погребка", extensions: ["json"] }],
+  }),
   pickImport: async () => {
     const selected = await open({
       title: "Импорт профилей Погребка",
       multiple: false,
       directory: false,
       filters: [{ name: "Перенос профилей Погребка", extensions: ["json"] }],
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+  pickNewBottleImport: async () => {
+    const selected = await open({
+      title: "Импорт новой бутылки",
+      multiple: false,
+      directory: false,
+      filters: [{ name: "Один профиль Погребка", extensions: ["json"] }],
     });
     return typeof selected === "string" ? selected : null;
   },
@@ -128,8 +149,27 @@ await listen<BottlesChangedWire>("bottles-changed", (event) => {
 // mountApp, чтобы первый refresh уже попал в меню.
 const trayEnabled = await invoke<boolean>("tray_enabled");
 if (trayEnabled) {
-  setRowsNotifier(initTray((id, action) => {
-    void performBottleAction(id, action);
+  setRowsNotifier(initTray({
+    onBottleAction: (id, action) => {
+      void performBottleAction(id, action);
+    },
+    onRdp: (id, port) => {
+      void performRdpLaunch(id, port);
+    },
+    onRefresh: () => {
+      void refreshBottles();
+      void daemonWatchdog();
+    },
+    onDoctor: () => switchScreen("doctor"),
+    onDaemonStart: () => {
+      void onStartDaemon();
+    },
+    onDaemonStop: () => {
+      void onDaemonStop();
+    },
+    onOpenLogs: () => {
+      void openLogsDirectory();
+    },
   }));
   // Закрытие окна сворачивает в tray (выход — через меню «Завершить»).
   const window = getCurrentWindow();

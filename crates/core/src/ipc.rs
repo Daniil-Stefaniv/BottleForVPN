@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::profile::BottleProfile;
-use crate::protocol::ForwardPort;
+use crate::protocol::{ForwardPort, OtpCode};
 
 /// Имя канала демона (Windows named pipe).
 pub const DAEMON_PIPE: &str = r"\\.\pipe\pogrebok-daemon";
@@ -276,6 +276,14 @@ pub enum GuiRequest {
     StartBottle { id: String },
     /// Опустить бутылку.
     StopBottle { id: String },
+    /// Ответить на фактический запрос дополнительного фактора.
+    SubmitOtp {
+        id: String,
+        request_id: u64,
+        code: OtpCode,
+    },
+    /// Закрыть запрос без ответа; незавершённый запуск будет отменён.
+    CancelOtp { id: String, request_id: u64 },
     /// Корректная остановка демона (кнопка «Остановить демона»,
     /// выход из трея): стоп всех бутылок → выход.
     Shutdown,
@@ -284,6 +292,10 @@ pub enum GuiRequest {
     Subscribe { token: String },
     /// Диагностика окружения; доступна без токена (CLI `pogrebok`).
     Doctor,
+    /// Переимпорт собственного Linux-апплаенса после остановки бутылок.
+    /// Обычное обновление затрагивает только дистрибутив Погребка; force —
+    /// аварийный сброс с остановкой WSL целиком и требует подтверждения GUI.
+    Upgrade { force: bool },
     /// Экспорт журналов в ZIP; доступен без токена (CLI `pogrebok`).
     LogsExport { dest: Option<PathBuf> },
     /// Статистика демона для карт состояния в Диагностике.
@@ -301,6 +313,11 @@ pub enum GuiReply {
     Stats(Box<DaemonStats>),
     /// Ответ на `Doctor`.
     DoctorReport { items: Vec<CheckItem> },
+    /// Ответ на `Upgrade`: версия протокола апплаенса до и после переимпорта.
+    Upgraded {
+        previous: Option<String>,
+        current: String,
+    },
     /// Ответ на `LogsExport`: путь к ZIP.
     Path(String),
 }
@@ -343,6 +360,14 @@ pub enum DaemonEvent {
         /// Активные пробросы на 127.0.0.1.
         forwards: Vec<ForwardPort>,
     },
+    /// Linux-клиент запросил одноразовый код. Код в событии отсутствует.
+    OtpRequested {
+        id: String,
+        request_id: u64,
+        prompt: String,
+    },
+    /// Challenge закрыт ответом, отменой или таймаутом.
+    OtpResolved { id: String, request_id: u64 },
     /// Событие журнала из реестра (спека §6) для живой консоли.
     Log(Box<crate::events::Event>),
 }
@@ -404,6 +429,7 @@ mod tests {
             vpn: VpnConfig::Env {
                 protocol: crate::profile::TunnelProtocol::WireGuard,
                 config: "wg-office-a.conf".to_string(),
+                otp: false,
             },
             expose: ExposeConfig {
                 socks5: 1080,
@@ -620,6 +646,8 @@ mod tests {
                 token: "ab".repeat(32),
             },
             GuiRequest::Doctor,
+            GuiRequest::Upgrade { force: false },
+            GuiRequest::Upgrade { force: true },
             GuiRequest::LogsExport { dest: None },
             GuiRequest::LogsExport {
                 dest: Some(PathBuf::from("C:\\logs.zip")),
@@ -647,6 +675,10 @@ mod tests {
                 appliance_version: Some("v3".to_string()),
             })),
             GuiReply::DoctorReport { items: vec![] },
+            GuiReply::Upgraded {
+                previous: Some("4".to_string()),
+                current: "5".to_string(),
+            },
             GuiReply::Path("C:\\logs.zip".to_string()),
         ];
         for reply in replies {

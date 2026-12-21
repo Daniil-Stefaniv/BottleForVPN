@@ -229,6 +229,7 @@ pub async fn serve_daemon(
         // Фоновый цикл живучести (T11, спека §9): поллинг агента,
         // авто-восстановление env-бутылок, живость host-интерфейсов.
         manager.spawn_health_loop(shutdown.clone(), manager::HEALTH_CHECK_PERIOD);
+        manager.spawn_otp_loop(shutdown.clone());
         let daemon = Arc::new(Daemon {
             registry,
             manager: Some(manager),

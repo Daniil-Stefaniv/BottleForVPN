@@ -1,7 +1,8 @@
-// Doctor-панель: `bottle --json doctor` → чек-лист ✓/⚠/✗ со сводкой
+// Doctor-панель: прямой GUI-запрос к демону → чек-лист ✓/⚠/✗ со сводкой
 // (ок/предупреждения/ошибки), кнопка «Собрать логи» → `logs export` →
 // путь + «Открыть папку» (Tauri opener — адаптер подключается из main.ts).
 
+import { gui } from "./backend";
 import { runBottleReply } from "./ipc";
 import type { CheckItem } from "./ipc";
 
@@ -57,11 +58,7 @@ export function renderDoctorChecks(items: CheckItem[]): void {
 
 /** Загружает и рисует отчёт doctor; ошибки прокидываются для тоста. */
 export async function loadDoctor(): Promise<void> {
-  const reply = await runBottleReply(["--json", "doctor"]);
-  if (!("DoctorReport" in reply)) {
-    throw new Error("Неожиданный ответ демона на doctor");
-  }
-  renderDoctorChecks(reply.DoctorReport.items);
+  renderDoctorChecks(await gui().doctor());
 }
 
 /**

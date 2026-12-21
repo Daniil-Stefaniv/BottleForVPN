@@ -6,11 +6,13 @@
 // демо-режим подставляют заглушки через setGuiApi.
 
 import type {
+  ApplianceUpgradeWire,
   BottleEditorDataWire,
   BottleImportOutcomeWire,
   BottleListRowWire,
   BottlesChangedWire,
   DaemonEventWire,
+  CheckItem,
   DaemonStatsWire,
   EventWire,
   ProfileImportOutcomeWire,
@@ -26,12 +28,19 @@ export interface GuiApi {
   daemonConnect(): Promise<void>;
   startBottle(id: string): Promise<void>;
   stopBottle(id: string): Promise<void>;
+  /** Ответ только на фактический challenge Linux-клиента; код не сохраняется. */
+  submitOtp(id: string, requestId: number, code: string): Promise<void>;
+  cancelOtp(id: string, requestId: number): Promise<void>;
   /** Открыть системный MSTSC на актуальном локальном TCP-пробросе. */
   launchRdp(id: string, port: number): Promise<void>;
   /** Shutdown демону: бутылки останавливаются, демон завершается. */
   stopDaemon(): Promise<void>;
   /** Статистика демона; throw — демон недоступен. */
   daemonStats(): Promise<DaemonStatsWire>;
+  /** Диагностика напрямую через GUI-канал, без внешнего CLI. */
+  doctor(): Promise<CheckItem[]>;
+  /** Переимпорт апплаенса; остановка и восстановление бутылок — в app.ts. */
+  upgradeAppliance(force: boolean): Promise<ApplianceUpgradeWire>;
   /** Сохранить логин/пароль бутылки в БД и синхронизировать демону. */
   updateCredentials(id: string, username: string, password: string): Promise<void>;
   /** Обновить VPN- и RDP-доступ из общей формы; пустой новый пароль сохраняет прежний. */
@@ -60,8 +69,12 @@ export interface GuiApi {
   saveBottle(args: SaveBottleArgsWire): Promise<void>;
   /** Экспорт всех профилей без VPN/RDP-логинов, паролей и PIN. */
   exportProfiles(path: string): Promise<number>;
+  /** Экспорт одной бутылки в JSON для кнопки «Импорт бутылки». */
+  exportBottle(id: string, path: string): Promise<void>;
   /** Импорт; при конфликтах без overwrite только запрашивает подтверждение. */
   importProfiles(path: string, overwrite: boolean): Promise<ProfileImportOutcomeWire>;
+  /** Создать новую бутылку из JSON ровно с одним профилем; возвращает её id. */
+  importNewBottle(path: string): Promise<string>;
   /** Импорт текстового VPN-конфига или JSON-профиля в конкретную строку. */
   importBottle(id: string, path: string, overwrite: boolean): Promise<BottleImportOutcomeWire>;
   /** Удаление из окна редактирования (БД + RemoveProfile демону). */

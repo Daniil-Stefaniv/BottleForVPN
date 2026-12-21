@@ -242,6 +242,7 @@ async fn bottles_up_down_full_cycle() {
         instance: INSTANCE,
         username: None,
         password: None,
+        otp: false,
     };
 
     let reply = bottles.up(args.clone()).await;

@@ -16,6 +16,9 @@
 //! Версия 4 расширила [`TunnelProtocol`] процессными коннекторами
 //! OpenConnect, openfortivpn, snx-rs и КриптоПро NGate. Общие поля кредов
 //! используются ими без добавления протоколоспецифичных секретов в RPC.
+//!
+//! Версия 5 добавила интерактивный challenge-response для второго фактора.
+//! Одноразовый код существует только в памяти и маскируется в `Debug`.
 
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -24,7 +27,31 @@ use serde::{Deserialize, Serialize};
 use crate::profile::TunnelProtocol;
 
 /// Версия RPC-протокола; сверяется в `Hello`/`HelloAck`.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
+
+/// Одноразовый ответ на challenge. Отдельный тип не даёт случайно
+/// напечатать секрет через `Debug` вместе с остальным запросом.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct OtpCode(String);
+
+impl OtpCode {
+    /// Создаёт значение после проверки на границе пользовательского ввода.
+    pub fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    /// Возвращает секрет только адаптеру, которому нужно передать ответ.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for OtpCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<скрыт>")
+    }
+}
 
 /// Запрос демона к агенту.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +65,16 @@ pub enum AgentRequest {
     Down { id: String, instance: u64 },
     /// Статус одной бутылки (`Some`) или всех (`None`).
     Status { id: Option<String> },
+    /// Передать одноразовый ответ ожидающему Linux-клиенту.
+    SubmitOtp {
+        id: String,
+        request_id: u64,
+        code: OtpCode,
+    },
+    /// Отменить ожидание и корректно разобрать незавершённый запуск.
+    CancelOtp { id: String, request_id: u64 },
+    /// Проверить повторный challenge у уже работающей бутылки.
+    PollOtp { id: String },
     /// Завершить работу агента.
     Shutdown,
 }
@@ -70,6 +107,10 @@ pub struct UpArgs {
     /// конфиг в tmpfs `/run/bottles/<id>/` с правами 0600.
     #[serde(default)]
     pub password: Option<String>,
+    /// Linux-клиент может запросить дополнительный одноразовый ответ.
+    /// Это разрешение на интерактивный адаптер, а не сам секрет.
+    #[serde(default)]
+    pub otp: bool,
 }
 
 /// Один TCP-проброс: слушатель на 127.0.0.1 → цель `host:port` в туннеле.
@@ -92,6 +133,13 @@ pub enum AgentReply {
     },
     /// Бутылка поднята (ответ на `Up`).
     Ready { id: String },
+    /// Промежуточный ответ на `Up` либо результат `PollOtp`: Linux-клиент
+    /// действительно запросил дополнительный фактор.
+    OtpRequested {
+        id: String,
+        request_id: u64,
+        prompt: String,
+    },
     /// Ответ на `Status`.
     Status { bottles: Vec<BottleStatusInfo> },
     /// Успех без данных (ответ на `Down`/`Shutdown`).
@@ -178,6 +226,7 @@ mod tests {
                 instance: 7,
                 username: None,
                 password: None,
+                otp: false,
             }),
             AgentRequest::Up(UpArgs {
                 id: "corp".to_string(),
@@ -189,6 +238,7 @@ mod tests {
                 instance: 0,
                 username: Some("user@corp".to_string()),
                 password: Some("s3cret".to_string()),
+                otp: true,
             }),
             AgentRequest::Down {
                 id: "office-a".to_string(),
@@ -202,6 +252,18 @@ mod tests {
                 id: Some("office-a".to_string()),
             },
             AgentRequest::Status { id: None },
+            AgentRequest::SubmitOtp {
+                id: "corp".to_string(),
+                request_id: 7,
+                code: OtpCode::new("123456".to_string()),
+            },
+            AgentRequest::CancelOtp {
+                id: "corp".to_string(),
+                request_id: 7,
+            },
+            AgentRequest::PollOtp {
+                id: "corp".to_string(),
+            },
             AgentRequest::Shutdown,
         ];
         for req in requests {
@@ -219,6 +281,11 @@ mod tests {
             },
             AgentReply::Ready {
                 id: "office-a".to_string(),
+            },
+            AgentReply::OtpRequested {
+                id: "corp".to_string(),
+                request_id: 7,
+                prompt: "Введите одноразовый код".to_string(),
             },
             AgentReply::Status {
                 bottles: vec![
@@ -262,6 +329,7 @@ mod tests {
             instance: 7,
             username: None,
             password: None,
+            otp: false,
         };
         let json = serde_json::to_string(&wireguard).expect("serialize UpArgs");
         assert!(
@@ -315,12 +383,13 @@ mod tests {
     }
 
     #[test]
-    fn protocol_version_is_four() {
+    fn protocol_version_is_five() {
         // Версия 2 добавила instance-поколения в Up/Down; версия 3 —
-        // креды auth-user-pass в UpArgs; версия 4 — новые TunnelProtocol.
+        // креды auth-user-pass в UpArgs; версия 4 — новые TunnelProtocol;
+        // версия 5 — коррелированный интерактивный второй фактор.
         // Аплаенсы старших версий отвергаются handshake-ошибкой VERSION
         // (без обратной совместимости: демон и агент ставятся одним пакетом).
-        assert_eq!(PROTOCOL_VERSION, 4);
+        assert_eq!(PROTOCOL_VERSION, 5);
     }
 
     /// Кадр `Up` старой формы (без полей кредов, протокол v2) читается:
@@ -335,5 +404,6 @@ mod tests {
         .expect("старая форма кадра без кредов читается");
         assert_eq!(args.username, None);
         assert_eq!(args.password, None);
+        assert!(!args.otp);
     }
 }

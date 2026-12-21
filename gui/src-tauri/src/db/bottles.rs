@@ -435,6 +435,7 @@ mod tests {
                 vpn: VpnConfig::Env {
                     protocol: TunnelProtocol::WireGuard,
                     config: format!("{id}.conf"),
+                    otp: false,
                 },
                 expose: ExposeConfig {
                     socks5: 1080,
@@ -520,6 +521,7 @@ mod tests {
         openvpn.profile.vpn = VpnConfig::Env {
             protocol: TunnelProtocol::OpenVpn,
             config: "client-b.ovpn".to_string(),
+            otp: false,
         };
         openvpn.credentials = None;
         vault.create_bottle(&openvpn).unwrap();

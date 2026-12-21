@@ -22,13 +22,17 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use bottle_core::profile::{
     is_bare_auth_user_pass_line, openvpn_config_needs_auth, TunnelProtocol,
 };
-use bottle_core::protocol::{err, AgentReply, BottleStatusInfo, ForwardPort, UpArgs};
+use bottle_core::protocol::{err, AgentReply, BottleStatusInfo, ForwardPort, OtpCode, UpArgs};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use crate::otp::OtpBroker;
 
 use crate::error::AgentError;
 use crate::netns::{
@@ -51,6 +55,8 @@ const TERM_WAIT: Duration = Duration::from_millis(500);
 const TERM_POLL: Duration = Duration::from_millis(50);
 /// Предел ожидания готовности OpenVPN (появление tun0).
 const OPENVPN_WAIT: Duration = Duration::from_secs(60);
+/// С интерактивным challenge добавляем до 120 с на ответ пользователя.
+const OPENVPN_OTP_WAIT: Duration = Duration::from_secs(180);
 /// Пауза между опросами tun0.
 const OPENVPN_POLL: Duration = Duration::from_secs(1);
 
@@ -64,6 +70,14 @@ struct LiveBottle {
     /// Ресурсы network namespace бутылки.
     handle: NetnsHandle,
     /// Поколение демона, которому принадлежит бутылка.
+    instance: u64,
+}
+
+struct PendingUp {
+    task: JoinHandle<AgentReply>,
+    events: tokio::sync::broadcast::Receiver<crate::otp::OtpChallenge>,
+    cancel: CancellationToken,
+    /// Поколение владельца запуска; `Down` чужого поколения не отменяет его.
     instance: u64,
 }
 
@@ -81,6 +95,10 @@ pub struct Bottles {
     cleanup_on_first_up: bool,
     /// Отложенная очистка выполняется один раз, без гонок параллельных `Up`.
     cleanup_done: Mutex<bool>,
+    /// Запуск, остановленный на фактическом challenge, продолжается SubmitOtp.
+    pending_up: tokio::sync::Mutex<HashMap<String, PendingUp>>,
+    /// Интерактивные адаптеры как запускающихся, так и живых бутылок.
+    otp: Mutex<HashMap<String, Arc<OtpBroker>>>,
 }
 
 impl Bottles {
@@ -91,6 +109,8 @@ impl Bottles {
             slots: Mutex::new(SlotTable::default()),
             cleanup_on_first_up: false,
             cleanup_done: Mutex::new(false),
+            pending_up: tokio::sync::Mutex::new(HashMap::new()),
+            otp: Mutex::new(HashMap::new()),
         }
     }
 
@@ -118,6 +138,162 @@ impl Bottles {
         );
     }
 
+    /// Начинает запуск. Для интерактивного OpenVPN `Up` может вернуть
+    /// промежуточный `OtpRequested`; задача и её ресурсы остаются в pending.
+    pub async fn start(self: &Arc<Self>, args: UpArgs) -> AgentReply {
+        if !args.otp {
+            return self.up(args).await;
+        }
+        if args.protocol != TunnelProtocol::OpenVpn {
+            return error_reply(
+                err::BAD_REQUEST,
+                "интерактивный второй фактор пока поддерживается адаптером OpenVPN/Pritunl; \
+                 отключите эту опцию для выбранного протокола",
+            );
+        }
+        if lock(&self.inner).contains_key(&args.id) || lock(&self.otp).contains_key(&args.id) {
+            return error_reply(err::ALREADY_UP, &format!("бутылка {} уже поднята", args.id));
+        }
+
+        let broker = Arc::new(OtpBroker::new(&args.id));
+        let events = broker.subscribe();
+        let cancel = CancellationToken::new();
+        lock(&self.otp).insert(args.id.clone(), Arc::clone(&broker));
+        let this = Arc::clone(self);
+        let task_args = args.clone();
+        let task_broker = Arc::clone(&broker);
+        let task_cancel = cancel.clone();
+        let task = tokio::spawn(async move {
+            this.up_inner(task_args, Some(task_broker), task_cancel)
+                .await
+        });
+        self.pending_up.lock().await.insert(
+            args.id.clone(),
+            PendingUp {
+                task,
+                events,
+                cancel,
+                instance: args.instance,
+            },
+        );
+        self.drive_pending(&args.id).await
+    }
+
+    /// Ответ на challenge либо продолжает первоначальный Up, либо будит
+    /// management-адаптер уже работающего OpenVPN.
+    pub async fn submit_otp(
+        self: &Arc<Self>,
+        id: &str,
+        request_id: u64,
+        code: OtpCode,
+    ) -> AgentReply {
+        let Some(broker) = lock(&self.otp).get(id).cloned() else {
+            return error_reply(err::NOT_FOUND, "интерактивная бутылка не найдена");
+        };
+        if let Err(message) = broker.submit(request_id, code) {
+            return error_reply(err::BAD_REQUEST, &message);
+        }
+        if self.pending_up.lock().await.contains_key(id) {
+            self.drive_pending(id).await
+        } else {
+            AgentReply::Ok
+        }
+    }
+
+    pub async fn cancel_otp(self: &Arc<Self>, id: &str, request_id: u64) -> AgentReply {
+        let Some(broker) = lock(&self.otp).get(id).cloned() else {
+            return error_reply(err::NOT_FOUND, "интерактивная бутылка не найдена");
+        };
+        if let Err(message) = broker.cancel(request_id) {
+            return error_reply(err::BAD_REQUEST, &message);
+        }
+        let cancel = {
+            let pending = self.pending_up.lock().await;
+            pending.get(id).map(|session| session.cancel.clone())
+        };
+        if let Some(cancel) = cancel {
+            cancel.cancel();
+            return self.drive_pending(id).await;
+        }
+
+        // Повторная MFA у работающего OpenVPN: management-адаптер завершается
+        // после отмены, поэтому оставлять туннель без обработчика нельзя.
+        // Отмена подключения проходит обычный Down своего поколения.
+        let instance = lock(&self.inner).get(id).map(|entry| entry.instance);
+        match instance {
+            Some(instance) => self.down(id, instance).await,
+            None => AgentReply::Ok,
+        }
+    }
+
+    /// Короткий poll не удерживает единственное control-соединение агента.
+    pub fn poll_otp(&self, id: &str) -> AgentReply {
+        let challenge = lock(&self.otp).get(id).and_then(|broker| broker.current());
+        match challenge {
+            Some(challenge) => AgentReply::OtpRequested {
+                id: challenge.id,
+                request_id: challenge.request_id,
+                prompt: challenge.prompt,
+            },
+            None => AgentReply::Ok,
+        }
+    }
+
+    async fn drive_pending(&self, id: &str) -> AgentReply {
+        enum Progress {
+            Challenge(crate::otp::OtpChallenge),
+            Finished(AgentReply),
+            Again,
+        }
+        loop {
+            let progress = {
+                let mut pending = self.pending_up.lock().await;
+                let Some(session) = pending.get_mut(id) else {
+                    return error_reply(err::NOT_FOUND, "ожидающий запуск не найден");
+                };
+                tokio::select! {
+                    result = &mut session.task => {
+                        let reply = match result {
+                            Ok(reply) => reply,
+                            Err(error) => error_reply(
+                                err::TUNNEL_FAILED,
+                                &format!("задача запуска завершилась аварийно: {error}"),
+                            ),
+                        };
+                        Progress::Finished(reply)
+                    }
+                    event = session.events.recv() => match event {
+                        Ok(challenge) => Progress::Challenge(challenge),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Progress::Again,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            Progress::Finished(error_reply(
+                                err::TUNNEL_FAILED,
+                                "канал интерактивного запуска неожиданно закрыт",
+                            ))
+                        }
+                    }
+                }
+            };
+            match progress {
+                Progress::Again => {}
+                Progress::Challenge(challenge) => {
+                    return AgentReply::OtpRequested {
+                        id: challenge.id,
+                        request_id: challenge.request_id,
+                        prompt: challenge.prompt,
+                    };
+                }
+                Progress::Finished(reply) => {
+                    self.pending_up.lock().await.remove(id);
+                    if !matches!(reply, AgentReply::Ready { .. }) {
+                        lock(&self.otp).remove(id);
+                    }
+                    return reply;
+                }
+            }
+        }
+    }
+
     /// Поднимает бутылку по аргументам `Up`: namespace + relay + мосты +
     /// туннель. Успех — [`AgentReply::Ready`]; любая неудача — полный
     /// разбор сделанного и [`AgentReply::Error`] с кодом
@@ -130,6 +306,15 @@ impl Bottles {
     /// `netns_up`; конфиг в tmpfs; туннель; `Ready`. Поколение
     /// [`UpArgs::instance`] сохраняется вместе с бутылкой.
     pub async fn up(&self, args: UpArgs) -> AgentReply {
+        self.up_inner(args, None, CancellationToken::new()).await
+    }
+
+    async fn up_inner(
+        &self,
+        args: UpArgs,
+        otp: Option<Arc<OtpBroker>>,
+        cancel: CancellationToken,
+    ) -> AgentReply {
         // Барьер идентификатора: id попадает в пути /run/netns, /etc/netns
         // и /run/bottles — "../evil" отсекается до любых обращений к системе.
         if let Err(error) = netns_name(&args.id) {
@@ -143,7 +328,7 @@ impl Bottles {
             Err(error) => return map_agent_error(error),
         };
 
-        match self.provision(&args, slot).await {
+        match self.provision(&args, slot, otp, cancel).await {
             Ok(()) => AgentReply::Ready { id: args.id },
             Err(error) => {
                 lock(&self.slots).free(slot.idx);
@@ -163,6 +348,34 @@ impl Bottles {
         if let Err(error) = netns_name(id) {
             return map_agent_error(error);
         }
+        // Pending Up ещё не в inner, но владеет слотом и namespace.
+        // Down своего поколения обязан отменить его, чужого — не трогать.
+        let pending = self.pending_up.lock().await;
+        if let Some(session) = pending.get(id) {
+            if session.instance != instance {
+                let stored = session.instance;
+                return error_reply(
+                    err::STALE_INSTANCE,
+                    &format!(
+                        "запуск бутылки {id} принадлежит поколению {stored}, запрос — {instance}; \
+                         запуск не тронут"
+                    ),
+                );
+            }
+            let cancel = session.cancel.clone();
+            drop(pending);
+            let broker = lock(&self.otp).get(id).cloned();
+            if let Some(broker) = broker {
+                if let Some(challenge) = broker.current() {
+                    let _ = broker.cancel(challenge.request_id);
+                }
+            }
+            cancel.cancel();
+            let _ = self.drive_pending(id).await;
+            lock(&self.otp).remove(id);
+            return AgentReply::Ok;
+        }
+        drop(pending);
         // Проверка и вынимание — под одним локом: чужое поколение
         // возвращает ручку в реестр атомарно, бутылка остаётся живой.
         let mut inner = lock(&self.inner);
@@ -185,6 +398,7 @@ impl Bottles {
             );
         }
         drop(inner);
+        lock(&self.otp).remove(id);
 
         let mut handle = entry.handle;
         let slot_idx = handle.slot.idx;
@@ -229,7 +443,13 @@ impl Bottles {
     /// Слот освобождает вызывающий [`Bottles::up`] при любой ошибке;
     /// эта функция отвечает за teardown всего, что успела создать сама
     /// (после успешного `netns_up` — полный down-путь).
-    async fn provision(&self, args: &UpArgs, slot: Slot) -> Result<(), AgentError> {
+    async fn provision(
+        &self,
+        args: &UpArgs,
+        slot: Slot,
+        otp: Option<Arc<OtpBroker>>,
+        cancel: CancellationToken,
+    ) -> Result<(), AgentError> {
         // Не на раннем boot: старое inbox-WSL ядро может надолго заблокировать
         // netlink/iptables до инициализации сети. Первый Up происходит после
         // handshake, когда eth0 уже готов; повторные вызовы NAT идемпотентны.
@@ -248,7 +468,7 @@ impl Bottles {
         }
 
         let mut handle = netns_up(&slot, &args.id, &args.forwards, args.socks5_port).await?;
-        let result = match launch_tunnel(&mut handle, args).await {
+        let result = match launch_tunnel(&mut handle, args, otp, cancel).await {
             Ok(()) => validate_forward_dns(&handle, &args.forwards),
             Err(error) => Err(error),
         };
@@ -335,7 +555,12 @@ fn validate_forward_dns(handle: &NetnsHandle, forwards: &[ForwardPort]) -> Resul
 
 /// Поднимает туннель бутылки по протоколу из аргументов и пишет
 /// конфиг + pid-файлы в tmpfs `/run/bottles/<id>/`.
-async fn launch_tunnel(handle: &mut NetnsHandle, args: &UpArgs) -> Result<(), AgentError> {
+async fn launch_tunnel(
+    handle: &mut NetnsHandle,
+    args: &UpArgs,
+    otp: Option<Arc<OtpBroker>>,
+    cancel: CancellationToken,
+) -> Result<(), AgentError> {
     let run_dir = bottle_run_dir(&args.id);
     create_run_dir(&run_dir)?;
     // pid relay — сразу: агент может погибнуть во время долгого ожидания
@@ -353,7 +578,7 @@ async fn launch_tunnel(handle: &mut NetnsHandle, args: &UpArgs) -> Result<(), Ag
             let config = prepare_openvpn_config(args, &run_dir)?;
             let config = pin_openvpn_remotes(&config);
             write_secret_file(&config_path, &config)?;
-            openvpn_up(handle, &config_path).await?;
+            openvpn_up(handle, &config_path, args, otp, cancel).await?;
         }
         TunnelProtocol::OpenConnect
         | TunnelProtocol::Openfortivpn
@@ -475,15 +700,54 @@ fn openvpn_remote_host_span(line: &str) -> Option<(usize, usize)> {
 /// stdin агента закрыт). Конфиг, где `auth-user-pass` уже ссылается на
 /// файл, не трогается — его содержимое на ответственности пользователя.
 fn prepare_openvpn_config(args: &UpArgs, run_dir: &Path) -> Result<String, AgentError> {
-    if !openvpn_config_needs_auth(&args.config) {
+    let needs_auth = openvpn_config_needs_auth(&args.config);
+    if !needs_auth && !args.otp {
         return Ok(args.config.clone());
     }
-    let (Some(username), Some(password)) = (&args.username, &args.password) else {
+    if needs_auth && (args.username.is_none() || args.password.is_none()) {
         return Err(AgentError::InvalidConfig(format!(
             "конфиг OpenVPN требует авторизацию (auth-user-pass) — \
              задайте логин и пароль при запуске: bottle start {}",
             args.id
         )));
+    }
+
+    if args.otp {
+        let socket = crate::openvpn::management_socket(run_dir);
+        let socket = socket
+            .to_str()
+            .ok_or_else(|| AgentError::InvalidConfig("путь management socket не UTF-8".into()))?;
+        let mut out = String::with_capacity(args.config.len() + 160);
+        // Рабочий конфиг получает один известный агенту management endpoint.
+        // Пользовательский auth-retry none несовместим с динамическим CRV1.
+        for line in args.config.lines() {
+            let directive = line.split_whitespace().next().unwrap_or("");
+            if matches!(
+                directive,
+                "management" | "management-query-passwords" | "auth-retry"
+            ) {
+                continue;
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "management {socket} unix\nmanagement-query-passwords\nauth-retry interact\n"
+        ));
+        if !args
+            .config
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some("auth-nocache"))
+        {
+            out.push_str("auth-nocache\n");
+        }
+        return Ok(out);
+    }
+
+    let (Some(username), Some(password)) = (&args.username, &args.password) else {
+        return Err(AgentError::InvalidConfig(
+            "для OpenVPN не переданы логин и пароль".into(),
+        ));
     };
     let auth_path = run_dir.join("auth.txt");
     write_secret_file(&auth_path, &format!("{username}\n{password}\n"))?;
@@ -521,7 +785,13 @@ fn prepare_openvpn_config(args: &UpArgs, run_dir: &Path) -> Result<String, Agent
 /// Готовность — появление интерфейса `tun0` (≤60 с, шаг 1 с): поллинг
 /// `ip link show tun0`; смерть процесса и таймаут —
 /// [`AgentError::TunnelFailed`].
-async fn openvpn_up(handle: &mut NetnsHandle, config_path: &Path) -> Result<(), AgentError> {
+async fn openvpn_up(
+    handle: &mut NetnsHandle,
+    config_path: &Path,
+    args: &UpArgs,
+    otp: Option<Arc<OtpBroker>>,
+    cancel: CancellationToken,
+) -> Result<(), AgentError> {
     let ns = handle.ns_name.clone();
     let config = config_path
         .to_str()
@@ -551,9 +821,31 @@ async fn openvpn_up(handle: &mut NetnsHandle, config_path: &Path) -> Result<(), 
         .stderr(log_err)
         .spawn()?;
     handle.tunnel_child = Some(child);
+    if let Some(broker) = otp {
+        let socket = crate::openvpn::management_socket(config_path.parent().ok_or_else(|| {
+            AgentError::InvalidConfig("у конфига OpenVPN нет родительского каталога".into())
+        })?);
+        handle.bridge_tasks.spawn(crate::openvpn::run_management(
+            socket,
+            args.username.clone().unwrap_or_default(),
+            args.password.clone().unwrap_or_default(),
+            broker,
+            cancel.clone(),
+        ));
+    }
 
-    let deadline = Instant::now() + OPENVPN_WAIT;
+    let wait = if args.otp {
+        OPENVPN_OTP_WAIT
+    } else {
+        OPENVPN_WAIT
+    };
+    let deadline = Instant::now() + wait;
     loop {
+        if cancel.is_cancelled() {
+            return Err(AgentError::TunnelFailed(
+                "запуск OpenVPN отменён: одноразовый код не передан".to_string(),
+            ));
+        }
         if run_in_ns(&ns, &["ip", "link", "show", "tun0"]).is_ok() {
             return Ok(());
         }
@@ -566,7 +858,7 @@ async fn openvpn_up(handle: &mut NetnsHandle, config_path: &Path) -> Result<(), 
         if Instant::now() + OPENVPN_POLL > deadline {
             return Err(AgentError::TunnelFailed(format!(
                 "интерфейс tun0 не появился за {} с{}",
-                OPENVPN_WAIT.as_secs(),
+                wait.as_secs(),
                 openvpn_log_hint(&log_path)
             )));
         }
@@ -1030,6 +1322,7 @@ mod tests {
             instance: 0,
             username,
             password,
+            otp: false,
         }
     }
 
@@ -1116,6 +1409,27 @@ mod tests {
         }
     }
 
+    /// OTP-режим передаёт логин/пароль через management и не создаёт auth.txt.
+    #[test]
+    fn openvpn_otp_uses_management_without_auth_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = "client\nauth-user-pass\nmanagement 127.0.0.1 7505\n\
+                      management-query-passwords\nauth-retry none\n";
+        let mut args = openvpn_args(config, Some(("user@corp", "s3cret")));
+        args.otp = true;
+
+        let out = prepare_openvpn_config(&args, tmp.path()).expect("OTP-конфиг подготовлен");
+        let socket = crate::openvpn::management_socket(tmp.path());
+        assert!(out.contains(&format!("management {} unix", socket.display())));
+        assert!(out.contains("management-query-passwords"));
+        assert!(out.contains("auth-retry interact"));
+        assert!(out.contains("auth-nocache"));
+        assert!(!out.contains("management 127.0.0.1 7505"));
+        assert!(!out.contains("auth-retry none"));
+        assert!(out.contains("client\nauth-user-pass\n"));
+        assert!(!tmp.path().join("auth.txt").exists());
+    }
+
     /// Голый auth-user-pass без кредов — понятная ошибка с подсказкой,
     /// а не мгновенный exit openvpn «could not read Auth username».
     #[test]
@@ -1150,6 +1464,7 @@ mod tests {
             instance: 0,
             username: None,
             password: None,
+            otp: false,
         };
         let reply = bottles.up(args).await;
         assert_eq!(reply.code(), err::BAD_REQUEST, "барьер id на уровне API");
@@ -1172,6 +1487,7 @@ mod tests {
             instance: 0,
             username: None,
             password: None,
+            otp: false,
         };
         let reply = bottles.up(args).await;
         assert_eq!(reply.code(), err::BAD_REQUEST);
@@ -1217,6 +1533,50 @@ mod tests {
         assert!(outcome.is_ok());
         let inner = lock(&bottles.inner);
         assert_eq!(inner["office-a"].instance, 3);
+    }
+
+    #[tokio::test]
+    async fn down_with_foreign_instance_does_not_cancel_pending_otp_up() {
+        let bottles = Bottles::new();
+        let broker = Arc::new(crate::otp::OtpBroker::new("office-a"));
+        let (challenge, _response) = broker.request("Код".into()).unwrap();
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(async { std::future::pending::<AgentReply>().await });
+        lock(&bottles.otp).insert("office-a".to_string(), Arc::clone(&broker));
+        bottles.pending_up.lock().await.insert(
+            "office-a".to_string(),
+            PendingUp {
+                task,
+                events: broker.subscribe(),
+                cancel: cancel.clone(),
+                instance: 7,
+            },
+        );
+
+        let reply = bottles.down("office-a", 8).await;
+
+        assert_eq!(reply.code(), err::STALE_INSTANCE);
+        assert_eq!(broker.current(), Some(challenge));
+        assert!(!cancel.is_cancelled());
+        assert!(bottles.pending_up.lock().await.contains_key("office-a"));
+
+        let session = bottles.pending_up.lock().await.remove("office-a").unwrap();
+        session.task.abort();
+    }
+
+    #[tokio::test]
+    async fn cancel_running_otp_tears_down_bottle_instead_of_only_adapter() {
+        let bottles = Arc::new(Bottles::new());
+        bottles.insert_for_test("office-a", 7);
+        let broker = Arc::new(crate::otp::OtpBroker::new("office-a"));
+        let (challenge, response) = broker.request("Повторный код".into()).unwrap();
+        lock(&bottles.otp).insert("office-a".to_string(), broker);
+
+        let _reply = bottles.cancel_otp("office-a", challenge.request_id).await;
+
+        assert!(response.await.unwrap().is_none());
+        assert!(bottles.status(Some("office-a")).is_empty());
+        assert!(!lock(&bottles.otp).contains_key("office-a"));
     }
 
     #[tokio::test]

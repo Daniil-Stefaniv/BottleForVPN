@@ -360,6 +360,7 @@ mod tests {
             vpn: VpnConfig::Env {
                 protocol: TunnelProtocol::WireGuard,
                 config: config.to_string(),
+                otp: false,
             },
             expose: ExposeConfig {
                 socks5: 0,

@@ -81,33 +81,36 @@ impl Vault {
             version: VERSION,
             profiles,
         };
-        let json = serde_json::to_string_pretty(&transfer)
-            .map_err(|error| format!("не удалось сформировать файл переноса: {error}"))?;
-        fs::write(path, format!("{json}\n")).map_err(|error| {
-            format!(
-                "не удалось записать файл переноса «{}»: {error}",
-                path.display()
-            )
-        })?;
+        write_transfer(path, transfer)?;
         Ok(count)
+    }
+
+    /// Экспортирует одну бутылку в файл, совместимый с `import_new_bottle`.
+    /// VPN/RDP-логины, пароли и PIN не попадают в JSON.
+    pub fn export_bottle(&self, id: &str, path: &Path) -> Result<(), String> {
+        let mut full = self
+            .get_full(id)?
+            .ok_or_else(|| format!("бутылка «{id}» не найдена"))?;
+        full.credentials = None;
+        full.config_text = full.config_text.map(|text| sanitize_config(&text));
+        write_transfer(
+            path,
+            TransferFile {
+                format: FORMAT.to_string(),
+                version: VERSION,
+                profiles: vec![TransferProfile {
+                    profile: full.profile,
+                    config_text: full.config_text,
+                }],
+            },
+        )
     }
 
     /// Проверяет и атомарно импортирует файл. Существующие локальные секреты
     /// сохраняются, потому что `write_profile` с `credentials=None` их не
     /// перезаписывает, а таблица RDP-кредов вообще не затрагивается.
     pub fn import_profiles(&self, path: &Path, overwrite: bool) -> Result<ImportOutcome, String> {
-        let metadata = fs::metadata(path).map_err(|error| {
-            format!(
-                "не удалось открыть файл переноса «{}»: {error}",
-                path.display()
-            )
-        })?;
-        if metadata.len() > MAX_TRANSFER_SIZE {
-            return Err("файл переноса превышает 64 МиБ".to_string());
-        }
-        let json = fs::read_to_string(path)
-            .map_err(|error| format!("не удалось прочитать файл переноса: {error}"))?;
-        let imported = parse_transfer(&json)?;
+        let imported = read_transfer(path)?;
 
         let existing: HashSet<String> = self
             .list_bottles()?
@@ -148,6 +151,28 @@ impl Vault {
             requires_confirmation: false,
             conflicts: vec![],
         })
+    }
+
+    /// Создаёт новую бутылку из переносимого JSON ровно с одним профилем.
+    /// Существующий id не перезаписывается: для замены есть импорт в строку.
+    /// Возвращает id созданной бутылки.
+    pub fn import_new_bottle(&self, path: &Path) -> Result<String, String> {
+        let mut imported = read_transfer(path)?;
+        if imported.len() != 1 {
+            return Err(format!(
+                "для импорта новой бутылки нужен JSON ровно с одним профилем, в файле: {}; несколько профилей импортируются через Настройки",
+                imported.len()
+            ));
+        }
+        let full = imported.remove(0);
+        let id = full.profile.id.clone();
+        if self.get_full(&id)?.is_some() {
+            return Err(format!(
+                "бутылка «{id}» уже существует; для её обновления используйте кнопку «Импорт» в строке бутылки"
+            ));
+        }
+        self.create_bottle(&full)?;
+        Ok(id)
     }
 
     /// Импортирует в существующую строку либо текстовый VPN-конфиг, либо один
@@ -249,6 +274,34 @@ impl Vault {
     }
 }
 
+/// Сериализует переносимый файл в одном формате для общего и одиночного экспорта.
+fn write_transfer(path: &Path, transfer: TransferFile) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(&transfer)
+        .map_err(|error| format!("не удалось сформировать файл переноса: {error}"))?;
+    fs::write(path, format!("{json}\n")).map_err(|error| {
+        format!(
+            "не удалось записать файл переноса «{}»: {error}",
+            path.display()
+        )
+    })
+}
+
+/// Читает и валидирует переносимый JSON до любой записи в БД.
+fn read_transfer(path: &Path) -> Result<Vec<FullProfile>, String> {
+    let metadata = fs::metadata(path).map_err(|error| {
+        format!(
+            "не удалось открыть файл переноса «{}»: {error}",
+            path.display()
+        )
+    })?;
+    if metadata.len() > MAX_TRANSFER_SIZE {
+        return Err("файл переноса превышает 64 МиБ".to_string());
+    }
+    let json = fs::read_to_string(path)
+        .map_err(|error| format!("не удалось прочитать файл переноса: {error}"))?;
+    parse_transfer(&json)
+}
+
 /// Разбирает и полностью валидирует переносимый JSON до любой записи в БД.
 fn parse_transfer(json: &str) -> Result<Vec<FullProfile>, String> {
     let transfer: TransferFile = serde_json::from_str(json)
@@ -333,6 +386,7 @@ mod tests {
                 vpn: VpnConfig::Env {
                     protocol: TunnelProtocol::Ngate,
                     config: "console_client.ini".to_string(),
+                    otp: false,
                 },
                 expose: ExposeConfig {
                     socks5: 0,
@@ -381,6 +435,57 @@ mod tests {
             assert!(!json.contains(secret));
         }
         assert!(json.contains("pogrebokTrustedRootBase64=MAo="));
+    }
+
+    #[test]
+    fn single_export_roundtrips_through_new_bottle_import_without_secrets() {
+        let source_tmp = tempfile::tempdir().unwrap();
+        let source = Vault::create(&source_tmp.path().join("source.db"), "pw").unwrap();
+        source
+            .store_bottle(
+                &profile(
+                    "office",
+                    "url=https://vpn.example\nusername=file-user-marker\npassword=file-password-marker\ncertificateContainerPIN=123456\npogrebokTrustedRootBase64=MAo=\n",
+                ),
+                false,
+                RdpCredentialsUpdate::Set {
+                    username: "rdp-user-marker".to_string(),
+                    password: "rdp-password-marker".to_string(),
+                },
+            )
+            .unwrap();
+        source
+            .create_bottle(&profile("other", "url=https://other.example\n"))
+            .unwrap();
+        let path = source_tmp.path().join("office.json");
+        source.export_bottle("office", &path).unwrap();
+
+        let json = fs::read_to_string(&path).unwrap();
+        assert!(!json.contains("other"));
+        for secret in [
+            "local-user-marker",
+            "local-password-marker",
+            "rdp-user-marker",
+            "rdp-password-marker",
+            "file-user-marker",
+            "file-password-marker",
+            "certificateContainerPIN",
+        ] {
+            assert!(!json.contains(secret));
+        }
+        assert!(json.contains("pogrebokTrustedRootBase64=MAo="));
+
+        let target_tmp = tempfile::tempdir().unwrap();
+        let target = Vault::create(&target_tmp.path().join("target.db"), "pw").unwrap();
+        assert_eq!(target.import_new_bottle(&path).unwrap(), "office");
+        let stored = target.get_full("office").unwrap().unwrap();
+        assert_eq!(stored.credentials, None);
+        assert_eq!(target.get_rdp_credentials("office").unwrap(), None);
+        assert!(stored
+            .config_text
+            .unwrap()
+            .contains("pogrebokTrustedRootBase64=MAo="));
+        assert!(target.get_full("other").unwrap().is_none());
     }
 
     #[test]
@@ -525,6 +630,85 @@ mod tests {
             .unwrap()
             .contains("pogrebokTrustedRootBase64=MAo="));
         assert_eq!(stored.credentials, initial.credentials);
+    }
+
+    #[test]
+    fn new_bottle_import_creates_profile_without_secrets_and_never_overwrites() {
+        let source_tmp = tempfile::tempdir().unwrap();
+        let source = Vault::create(&source_tmp.path().join("source.db"), "pw").unwrap();
+        let mut imported = profile(
+            "new-office",
+            "url=https://new.example\npassword=file-password-marker\npogrebokTrustedRootBase64=MAo=\n",
+        );
+        imported.profile.name = "Новый офис".to_string();
+        imported.profile.expose.dns = Some("10.20.0.53".parse().unwrap());
+        source.create_bottle(&imported).unwrap();
+        let path = source_tmp.path().join("one-profile.json");
+        source.export_profiles(&path).unwrap();
+
+        let target_tmp = tempfile::tempdir().unwrap();
+        let target = Vault::create(&target_tmp.path().join("target.db"), "pw").unwrap();
+        assert_eq!(target.import_new_bottle(&path).unwrap(), "new-office");
+        let stored = target.get_full("new-office").unwrap().unwrap();
+        assert_eq!(stored.profile.name, "Новый офис");
+        assert_eq!(
+            stored.profile.expose.dns,
+            Some("10.20.0.53".parse().unwrap())
+        );
+        assert_eq!(stored.credentials, None);
+        assert_eq!(target.get_rdp_credentials("new-office").unwrap(), None);
+        let config = stored.config_text.unwrap();
+        assert!(config.contains("pogrebokTrustedRootBase64=MAo="));
+        assert!(!config.contains("file-password-marker"));
+
+        let error = target.import_new_bottle(&path).unwrap_err();
+        assert!(error.contains("уже существует"));
+        assert_eq!(
+            target.get_full("new-office").unwrap().unwrap().profile.name,
+            "Новый офис"
+        );
+    }
+
+    #[test]
+    fn new_bottle_import_rejects_multiple_profiles_without_writes() {
+        let source_tmp = tempfile::tempdir().unwrap();
+        let source = Vault::create(&source_tmp.path().join("source.db"), "pw").unwrap();
+        source
+            .create_bottle(&profile("one", "url=https://one.example\n"))
+            .unwrap();
+        source
+            .create_bottle(&profile("two", "url=https://two.example\n"))
+            .unwrap();
+        let path = source_tmp.path().join("two-profiles.json");
+        source.export_profiles(&path).unwrap();
+
+        let target_tmp = tempfile::tempdir().unwrap();
+        let target = Vault::create(&target_tmp.path().join("target.db"), "pw").unwrap();
+        let error = target.import_new_bottle(&path).unwrap_err();
+        assert!(error.contains("ровно с одним профилем"));
+        assert!(target.list_bottles().unwrap().is_empty());
+    }
+
+    #[test]
+    fn import_rejects_otp_for_unsupported_protocol_before_writing() {
+        let mut imported = profile("office", "[Interface]\nPrivateKey = test\n");
+        imported.profile.vpn = VpnConfig::Env {
+            protocol: TunnelProtocol::WireGuard,
+            config: "wireguard.conf".to_string(),
+            otp: true,
+        };
+        let json = serde_json::to_string(&TransferFile {
+            format: FORMAT.to_string(),
+            version: VERSION,
+            profiles: vec![TransferProfile {
+                profile: imported.profile,
+                config_text: imported.config_text,
+            }],
+        })
+        .unwrap();
+
+        let error = parse_transfer(&json).unwrap_err();
+        assert!(error.contains("OpenVPN/Pritunl"), "{error}");
     }
 
     #[test]

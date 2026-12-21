@@ -1,8 +1,8 @@
 // Редактор бутылки (Task 16, спека §3.3): единая форма создания и
 // редактирования. В Tauri живёт в дочернем окне ОС (editor.html,
 // главное заблокировано), в демо — overlay поверх главного; разница —
-// только в EditorHost. Новые бутылки создаются только в Linux; host —
-// legacy-режим для редактирования уже существующих профилей. Id
+// только в EditorHost. Новые бутылки создаются как Linux-окружения;
+// существующие host-профили редактируются в отдельной Legacy-форме. Id
 // генерируется из имени (редактируемо); чекбокс «сохранить логин и
 // пароль» доступен всем env-протоколам кроме WireGuard. Ошибки БД
 // (дубль id и пр.) маппятся на поля формы (Review Focus #5).
@@ -135,25 +135,53 @@ export function fieldForError(message: string): string | null {
 /** Активные состояния: баннер «применится после перезапуска» + запрет удаления. */
 const ACTIVE_STATES = new Set(["starting", "up", "degraded", "stopping"]);
 
+/** Файловый режим не должен сохранять ранее введённые параметры и секреты в скрытой форме. */
+const EMPTY_VPN_FORM_VALUES: VpnFormValues = {
+  gateway: "",
+  port: "",
+  openVpnProto: "",
+  snxTunnel: "",
+  authGroup: "",
+  loginType: "",
+  trustedCert: "",
+  wgAddress: "",
+  wgPrivateKey: "",
+  wgPublicKey: "",
+  wgPresharedKey: "",
+  wgAllowedIps: "",
+  wgKeepalive: "",
+  ngateCommonName: "",
+  ngateSha1: "",
+  ngatePin: "",
+  ngateTrustedRoot: "",
+  extra: "",
+  wgPeerExtra: "",
+  openVpnExtraRemotes: "",
+  openVpnAuth: false,
+};
+
 interface EditorRefs {
   form: HTMLFormElement;
   title: HTMLElement;
   banner: HTMLElement;
   name: HTMLInputElement;
   id: HTMLInputElement;
-  sectionEnv: HTMLElement;
-  sectionHost: HTMLElement;
   protocol: HTMLSelectElement;
+  envSection: HTMLFieldSetElement;
+  hostSection: HTMLFieldSetElement;
+  client: HTMLInputElement;
+  args: HTMLInputElement;
+  endpoints: HTMLInputElement;
+  interface: HTMLInputElement;
   builder: HTMLElement;
   config: HTMLInputElement;
   configHint: HTMLElement;
+  configFileHint: HTMLElement;
   configProtocolHint: HTMLElement;
   credsRow: HTMLElement;
   saveCreds: HTMLInputElement;
-  vpn: HTMLInputElement;
-  vpnArgs: HTMLInputElement;
-  endpoints: HTMLInputElement;
-  vpnInterface: HTMLInputElement;
+  otpRow: HTMLElement;
+  otp: HTMLInputElement;
   socks5: HTMLInputElement;
   dns: HTMLInputElement;
   forwards: HTMLInputElement;
@@ -285,6 +313,9 @@ function buildDom(root: HTMLElement): EditorRefs {
                <button type="button" id="e-config-pick">Выбрать…</button>
              </div>
              <p class="field-hint" id="e-config-protocol-hint"></p>
+             <p class="field-hint" id="e-config-file-hint" hidden>
+               Используется готовый файл. Параметры ручного конструктора не применяются.
+             </p>
              <p class="field-hint" id="e-config-hint" hidden>
                Конфиг уже в хранилище — выберите файл, только чтобы заменить.
              </p>
@@ -296,16 +327,39 @@ function buildDom(root: HTMLElement): EditorRefs {
               сохранить логин и пароль в хранилище
             </label>
           </div>
+          <div class="field span-2" id="e-otp-row" hidden>
+            <label class="chk-row" for="e-otp">
+              <input type="checkbox" id="e-otp" />
+              VPN использует второй фактор (одноразовый код)
+            </label>
+            <p class="field-hint">
+              Для OpenVPN/Pritunl. Погребок покажет окно только когда Linux-клиент
+              действительно запросит код, в том числе при повторной аутентификации.
+              Сам код не сохраняется.
+            </p>
+          </div>
         </div>
       </fieldset>
       <fieldset class="form-section" id="e-section-host" hidden>
-        <legend>VPN · Legacy</legend>
-        <p class="section-hint"><strong>Legacy:</strong> существующий профиль фирменного Windows-клиента. Создание host-бутылок отключено; для новых подключений используйте Linux-окружение. Маршруты ставит служба pogrebok-svc.</p>
+        <legend>Windows VPN-клиент · Legacy</legend>
+        <p class="section-hint">Существующий host-профиль. Создание новых host-бутылок недоступно.</p>
         <div class="form-grid">
-          ${field("VPN-клиент", "e-vpn", `<input id="e-vpn" placeholder="C:\\vpn\\anyconnect.exe" />`, true)}
-          ${field("Аргументы клиента", "e-vpn-args", `<input id="e-vpn-args" />`)}
-          ${field("Endpoint'ы (через пробел)", "e-endpoints", `<input id="e-endpoints" />`)}
-          ${field("Интерфейс (необязательно)", "e-vpn-interface", `<input id="e-vpn-interface" />`, true)}
+          ${field(
+            "Путь к VPN-клиенту",
+            "e-client",
+            `<input id="e-client" autocomplete="off" placeholder="C:\\Program Files\\Vendor\\vpn.exe" />
+             <p class="field-error" data-for="e-client" hidden></p>`,
+            true,
+          )}
+          ${field("Аргументы запуска", "e-client-args", `<input id="e-client-args" autocomplete="off" />`)}
+          ${field("Интерфейс (необязательно)", "e-interface", `<input id="e-interface" autocomplete="off" />`)}
+          ${field(
+            "VPN-шлюзы (через пробел)",
+            "e-endpoints",
+            `<input id="e-endpoints" autocomplete="off" placeholder="vpn.example.com" />
+             <p class="field-error" data-for="e-endpoints" hidden></p>`,
+            true,
+          )}
         </div>
       </fieldset>
       <fieldset class="form-section">
@@ -408,19 +462,22 @@ function buildDom(root: HTMLElement): EditorRefs {
     banner: q("#e-banner"),
     name: q<HTMLInputElement>("#e-name"),
     id: q<HTMLInputElement>("#e-id"),
-    sectionEnv: q("#e-section-env"),
-    sectionHost: q("#e-section-host"),
     protocol: q<HTMLSelectElement>("#e-protocol"),
+    envSection: q<HTMLFieldSetElement>("#e-section-env"),
+    hostSection: q<HTMLFieldSetElement>("#e-section-host"),
+    client: q<HTMLInputElement>("#e-client"),
+    args: q<HTMLInputElement>("#e-client-args"),
+    endpoints: q<HTMLInputElement>("#e-endpoints"),
+    interface: q<HTMLInputElement>("#e-interface"),
     builder: q("#e-config-builder"),
     config: q<HTMLInputElement>("#e-config"),
     configHint: q("#e-config-hint"),
+    configFileHint: q("#e-config-file-hint"),
     configProtocolHint: q("#e-config-protocol-hint"),
     credsRow: q("#e-creds-check-row"),
     saveCreds: q<HTMLInputElement>("#e-save-creds"),
-    vpn: q<HTMLInputElement>("#e-vpn"),
-    vpnArgs: q<HTMLInputElement>("#e-vpn-args"),
-    endpoints: q<HTMLInputElement>("#e-endpoints"),
-    vpnInterface: q<HTMLInputElement>("#e-vpn-interface"),
+    otpRow: q("#e-otp-row"),
+    otp: q<HTMLInputElement>("#e-otp"),
     socks5: q<HTMLInputElement>("#e-socks5"),
     dns: q<HTMLInputElement>("#e-dns"),
     forwards: q<HTMLInputElement>("#e-forwards"),
@@ -453,9 +510,9 @@ export async function mountEditor(root: HTMLElement): Promise<void> {
   const isEdit = context.id !== null;
   const isActive = context.state !== null && ACTIVE_STATES.has(context.state);
 
-  let kind: "env" | "host" = "env";
   let idTouched = isEdit; // в edit id readonly — автогенерации нет
   let hasStoredRdpCredentials = false;
+  let editorKind: "env" | "host" = "env";
 
   const syncRdpFields = (): void => {
     refs.rdpUsername.disabled = !refs.saveRdpCreds.checked;
@@ -552,20 +609,43 @@ export async function mountEditor(root: HTMLElement): Promise<void> {
       configInput(name as keyof VpnFormValues).value = String(value);
     }
     refs.builder.dataset.ngateTrustedRoot = values.ngateTrustedRoot;
+    if (values.ngateTrustedRoot === "") {
+      ngateRootInput.value = "";
+    }
     syncNgateRoot(values.ngateTrustedRoot === "" ? "" : "Сертификат сохранён в профиле бутылки");
     refs.builder.dataset.wgPeerExtra = values.wgPeerExtra;
     refs.builder.dataset.openVpnExtraRemotes = values.openVpnExtraRemotes;
     refs.builder.dataset.openVpnAuth = String(values.openVpnAuth);
   };
 
-  const syncKind = (): void => {
-    refs.sectionEnv.hidden = kind !== "env";
-    refs.sectionHost.hidden = kind !== "host";
-    syncCredsRow();
+  let configFileSelected = false;
+  const syncConfigFileMode = (clearValues: boolean): void => {
+    const useFile = refs.config.value.trim() !== "";
+    if (clearValues && useFile !== configFileSelected) {
+      fillVpnValues(
+        useFile
+          ? EMPTY_VPN_FORM_VALUES
+          : isTunnelProtocol(refs.protocol.value)
+            ? defaultVpnFormValues(refs.protocol.value)
+            : EMPTY_VPN_FORM_VALUES,
+      );
+      for (const error of refs.builder.querySelectorAll<HTMLElement>(".field-error")) {
+        error.hidden = true;
+        error.textContent = "";
+      }
+      for (const fieldEl of refs.builder.querySelectorAll<HTMLElement>("[aria-invalid]")) {
+        fieldEl.removeAttribute("aria-invalid");
+      }
+    }
+    configFileSelected = useFile;
+    refs.builder.hidden = useFile;
+    refs.configFileHint.hidden = !useFile;
   };
+  refs.config.addEventListener("input", () => syncConfigFileMode(true));
+
   const syncCredsRow = (): void => {
-    refs.credsRow.hidden =
-      kind !== "env" || !protocolSupportsCredentials(refs.protocol.value);
+    refs.credsRow.hidden = !protocolSupportsCredentials(refs.protocol.value);
+    refs.otpRow.hidden = refs.protocol.value !== "openvpn";
     if (isTunnelProtocol(refs.protocol.value)) {
       refs.configProtocolHint.textContent = protocolConfigHint(refs.protocol.value);
     }
@@ -608,7 +688,7 @@ export async function mountEditor(root: HTMLElement): Promise<void> {
     syncCredsRow();
   };
   refs.protocol.addEventListener("change", () => {
-    if (isTunnelProtocol(refs.protocol.value)) {
+    if (isTunnelProtocol(refs.protocol.value) && refs.config.value.trim() === "") {
       fillVpnValues(defaultVpnFormValues(refs.protocol.value));
     }
     syncProtocol();
@@ -629,6 +709,7 @@ export async function mountEditor(root: HTMLElement): Promise<void> {
         .then((path) => {
           if (path !== null) {
             refs.config.value = path;
+            syncConfigFileMode(true);
           }
         });
     });
@@ -668,12 +749,11 @@ export async function mountEditor(root: HTMLElement): Promise<void> {
     const args: SaveBottleArgsWire = {
       id: refs.id.value.trim(),
       name: refs.name.value.trim(),
-      kind,
+      kind: editorKind,
       is_edit: isEdit,
       socks5: Number.parseInt(refs.socks5.value, 10) || 0,
       forwards: refs.forwards.value.split(/[\s,]+/).filter((v) => v !== ""),
-      save_credentials:
-        kind === "env" &&
+      save_credentials: editorKind === "env" &&
         protocolSupportsCredentials(refs.protocol.value) &&
         refs.saveCreds.checked,
       save_rdp_credentials: refs.saveRdpCreds.checked,
@@ -682,10 +762,20 @@ export async function mountEditor(root: HTMLElement): Promise<void> {
       args.rdp_username = refs.rdpUsername.value.trim();
       args.rdp_password = refs.rdpPassword.value;
     }
-    if (kind === "env") {
+    if (editorKind === "host") {
+      args.client = refs.client.value.trim();
+      args.endpoints = refs.endpoints.value.split(/[\s,]+/).filter((v) => v !== "");
+      if (refs.args.value.trim() !== "") {
+        args.args = refs.args.value.trim();
+      }
+      if (refs.interface.value.trim() !== "") {
+        args.interface = refs.interface.value.trim();
+      }
+    } else {
       args.protocol = isTunnelProtocol(refs.protocol.value)
         ? refs.protocol.value
         : "wireguard";
+      args.otp = args.protocol === "openvpn" && refs.otp.checked;
       const config = refs.config.value.trim();
       if (config !== "") {
         args.config_path = config;
@@ -695,15 +785,6 @@ export async function mountEditor(root: HTMLElement): Promise<void> {
           readVpnValues(),
           args.save_credentials === true,
         );
-      }
-    } else {
-      args.client = refs.vpn.value.trim();
-      if (refs.vpnArgs.value.trim() !== "") {
-        args.args = refs.vpnArgs.value.trim();
-      }
-      args.endpoints = refs.endpoints.value.split(/[\s,]+/).filter((v) => v !== "");
-      if (refs.vpnInterface.value.trim() !== "") {
-        args.interface = refs.vpnInterface.value.trim();
       }
     }
     if (refs.dns.value.trim() !== "") {
@@ -881,11 +962,13 @@ export async function mountEditor(root: HTMLElement): Promise<void> {
       refs.submitBtn.disabled = true;
       return;
     }
+    if (data.profile.kind === "host") {
+      editorKind = "host";
+      refs.envSection.hidden = true;
+      refs.hostSection.hidden = false;
+    }
     hasStoredRdpCredentials = data.has_rdp_credentials;
-    fillForm(refs, data, (nextKind) => {
-      kind = nextKind;
-      syncKind();
-    });
+    fillForm(refs, data);
     refs.configHint.hidden = !data.has_config;
     if (data.has_config && "protocol" in data.profile.vpn) {
       refs.config.placeholder = data.profile.vpn.config;
@@ -906,15 +989,15 @@ export async function mountEditor(root: HTMLElement): Promise<void> {
   if (!isEdit && isTunnelProtocol(refs.protocol.value)) {
     fillVpnValues(defaultVpnFormValues(refs.protocol.value));
   }
-  syncKind();
   syncProtocol();
+  // При открытии edit сохранённый конфиг уже разобран в форму: только синхронизируем видимость.
+  syncConfigFileMode(false);
 }
 
 /** Заполняет форму профилем из БД (edit). */
 function fillForm(
   refs: EditorRefs,
   data: BottleEditorDataWire,
-  setKind: (kind: "env" | "host") => void,
 ): void {
   const profile = data.profile;
   refs.id.value = profile.id;
@@ -930,14 +1013,13 @@ function fillForm(
   refs.rdpPassword.disabled = !data.has_rdp_credentials;
   refs.rdpPasswordHint.hidden = !data.has_rdp_credentials;
   if (profile.kind === "env" && "protocol" in profile.vpn) {
-    setKind("env");
     refs.protocol.value = profile.vpn.protocol;
+    refs.otp.checked = profile.vpn.otp === true;
     // Сам конфиг — в БД; поле файла пустое (подстановка — placeholder).
   } else if (profile.kind === "host" && "client" in profile.vpn) {
-    setKind("host");
-    refs.vpn.value = profile.vpn.client;
-    refs.vpnArgs.value = profile.vpn.args ?? "";
+    refs.client.value = profile.vpn.client;
+    refs.args.value = profile.vpn.args ?? "";
     refs.endpoints.value = profile.vpn.endpoints.join(" ");
-    refs.vpnInterface.value = profile.vpn.interface ?? "";
+    refs.interface.value = profile.vpn.interface ?? "";
   }
 }

@@ -9,6 +9,8 @@ pub mod connectors;
 pub mod control;
 pub mod error;
 pub mod netns;
+pub mod openvpn;
+pub mod otp;
 pub mod relay_run;
 pub mod token;
 pub mod wg;

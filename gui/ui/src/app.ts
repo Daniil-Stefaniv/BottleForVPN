@@ -1,4 +1,4 @@
-// Каркас приложения 0.4: общий список Linux-бутылок и legacy-профилей,
+// Каркас приложения 0.4: общий список Linux-бутылок,
 // вкладка «Диагностика», сетка бутылок из
 // БД (работает без демона), статусы — push-событиями демона (замена
 // поллинга; watchdog 30 с ловит тихий разрыв), командная панель демона
@@ -14,9 +14,11 @@ import {
   type BottleRow,
 } from "./list";
 import { askCredentials } from "./creds";
+import { mountAppContextMenu } from "./context-menu";
+import { handleOtpEvent, mountOtpDialog, resetOtpDialog } from "./otp";
 import { mountConsole, type ConsoleHandle } from "./console";
 import { remediesForText, type Remedy } from "./remedies";
-import { collectLogs, loadDoctor } from "./doctor";
+import { collectLogs, loadDoctor, renderDoctorChecks } from "./doctor";
 import {
   installHotkeys,
   persistTab,
@@ -26,7 +28,11 @@ import {
 
 export interface ProfileTransferHost {
   pickExport(): Promise<string | null>;
+  /** Файл для экспорта одной выбранной бутылки. */
+  pickBottleExport?(id: string): Promise<string | null>;
   pickImport(): Promise<string | null>;
+  /** JSON одного профиля для создания новой бутылки. */
+  pickNewBottleImport?(): Promise<string | null>;
   /** Файл для импорта в конкретную строку: VPN-конфиг или JSON профиля. */
   pickBottleImport?(): Promise<string | null>;
   /** Нативный диалог Tauri: WebView2 может молча отклонять window.confirm. */
@@ -82,6 +88,7 @@ function showToast(
   message: string,
   kind: ToastKind = "error",
   remedies: Remedy[] = [],
+  persistent = false,
 ): void {
   const toast = document.querySelector<HTMLElement>("#toast");
   if (toast === null) {
@@ -112,9 +119,11 @@ function showToast(
   }
   toast.className = kind === "success" ? "toast-success" : "toast-error";
   toast.hidden = false;
-  toastTimer = window.setTimeout(() => {
-    toast.hidden = true;
-  }, remedies.length > 0 ? TOAST_REMEDY_MS : TOAST_MS);
+  if (!persistent) {
+    toastTimer = window.setTimeout(() => {
+      toast.hidden = true;
+    }, remedies.length > 0 ? TOAST_REMEDY_MS : TOAST_MS);
+  }
 }
 
 /** Подписчик на обновления строк сетки (tray-меню). */
@@ -127,7 +136,13 @@ export function setRowsNotifier(fn: ((rows: BottleRow[]) => void) | null): void 
 /** Действие, выполняемое прямо сейчас: спиннер на кнопке строки. */
 const pendingActions = new Map<string, BottleAction>();
 
+/** Локальные запуски MSTSC: оранжевая заливка до остановки соответствующей бутылки. */
+const rdpLaunchedIds = new Set<string>();
+
 let daemonDown = false;
+
+/** Одно обновление апплаенса на весь GUI: старт/диагностика/кнопка делят операцию. */
+let applianceUpgrade: Promise<void> | null = null;
 
 /** Последние строки (для перерисовки при событиях без запроса к БД). */
 let rowsCache: BottleRow[] = [];
@@ -169,8 +184,6 @@ function renderAll(rows: BottleRow[]): void {
       tab.textContent = `Бутылки · ${rows.length}`;
     }
   }
-  // Host не предлагается для новых профилей, но существующие legacy-бутылки
-  // остаются видимыми и управляемыми рядом с Linux-бутылками.
   renderBottleGrid(rows, daemonDown, pendingActions, {
     onAction: (id, action) => {
       void performBottleAction(id, action);
@@ -180,6 +193,9 @@ function renderAll(rows: BottleRow[]): void {
     },
     onImport: (id) => {
       void performBottleImport(id);
+    },
+    onExport: (id) => {
+      void performBottleExport(id);
     },
     onEdit: (id) => {
       const row = rowsCache.find((item) => item.id === id);
@@ -216,6 +232,21 @@ export async function refreshBottles(): Promise<BottleRow[]> {
 /** Пересобирает строки из кэшей (профили БД + рантайм) и рисует. */
 function remerge(): BottleRow[] {
   const rows = mergeListStatus(profilesCache, [...runtimeCache.values()]);
+  const present = new Set(rows.map((row) => row.id));
+  for (const id of rdpLaunchedIds) {
+    if (!present.has(id)) {
+      rdpLaunchedIds.delete(id);
+    }
+  }
+  for (const row of rows) {
+    const available = !daemonDown &&
+      (row.state === "up" || row.state === "degraded") &&
+      row.forwards.length > 0;
+    if (!available) {
+      rdpLaunchedIds.delete(row.id);
+    }
+    row.rdpLaunched = available && rdpLaunchedIds.has(row.id);
+  }
   rowsCache = rows;
   renderAll(rows);
   rowsNotifier?.(rows);
@@ -276,6 +307,8 @@ export function handleDaemonEvent(event: DaemonEventWire): void {
       }
     }
     remerge();
+  } else if ("OtpRequested" in event || "OtpResolved" in event) {
+    handleOtpEvent(event);
   } else {
     daemonLogFeed.push(event.Log);
     daemonLogListener?.(event.Log);
@@ -284,6 +317,7 @@ export function handleDaemonEvent(event: DaemonEventWire): void {
 
 /** Разрыв event-соединения: статусы неизвестны, watchdog поднимет. */
 export function handleDaemonDisconnected(): void {
+  resetOtpDialog();
   if (daemonDown) {
     return;
   }
@@ -304,6 +338,7 @@ export async function daemonWatchdog(): Promise<void> {
       daemonDown = false;
       try {
         await gui().daemonConnect();
+        await ensureApplianceCompatible();
       } catch (error) {
         daemonDown = true;
         showToast(error instanceof Error ? error.message : String(error));
@@ -311,11 +346,7 @@ export async function daemonWatchdog(): Promise<void> {
     }
     remerge();
   } catch {
-    if (!daemonDown) {
-      daemonDown = true;
-      runtimeCache.clear();
-      remerge();
-    }
+    handleDaemonDisconnected();
   }
 }
 
@@ -332,7 +363,24 @@ export async function performBottleAction(
   renderAll(rowsCache);
   try {
     if (action === "start") {
-      await gui().startBottle(id);
+      // Если автообновление уже идёт, не запускаем второй переимпорт.
+      if (applianceUpgrade !== null) {
+        await applianceUpgrade;
+      }
+      try {
+        await gui().startBottle(id);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (!isApplianceIncompatible(message)) {
+          throw error;
+        }
+        await updateApplianceAndRestore(
+          false,
+          activeBottleIds().filter((activeId) => activeId !== id),
+          true,
+        );
+        await gui().startBottle(id);
+      }
     } else {
       await gui().stopBottle(id);
     }
@@ -349,6 +397,54 @@ export async function performBottleAction(
 export async function performRdpLaunch(id: string, port: number): Promise<void> {
   try {
     await gui().launchRdp(id, port);
+    rdpLaunchedIds.add(id);
+    remerge();
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : String(error));
+  }
+}
+
+/** Экспортирует одну строку в JSON, совместимый с кнопкой «Импорт бутылки». */
+export async function performBottleExport(id: string): Promise<void> {
+  const host = profileTransferHost;
+  if (host?.pickBottleExport === undefined) {
+    return;
+  }
+  if (!confirmAction(
+    `Экспорт бутылки ${id} сохранит настройки, пробросы, сертификаты и встроенные криптографические ключи VPN. ` +
+      "Логины, пароли и PIN не попадут в файл. Храните файл как конфиденциальный. Продолжить?",
+  )) {
+    return;
+  }
+  try {
+    const path = await host.pickBottleExport(id);
+    if (path === null) {
+      return;
+    }
+    await gui().exportBottle(id, path);
+    showToast(`Бутылка ${id} экспортирована. Файл: ${path}`, "success");
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : String(error));
+  }
+}
+
+/** Создаёт новую бутылку из переносимого JSON с одним профилем. */
+export async function performNewBottleImport(): Promise<void> {
+  const host = profileTransferHost;
+  if (host?.pickNewBottleImport === undefined) {
+    return;
+  }
+  try {
+    const path = await host.pickNewBottleImport();
+    if (path === null) {
+      return;
+    }
+    const id = await gui().importNewBottle(path);
+    showToast(
+      `Бутылка ${id} импортирована. Введите учётные данные на этом ПК.`,
+      "success",
+    );
+    await refreshBottles();
   } catch (error) {
     showToast(error instanceof Error ? error.message : String(error));
   }
@@ -444,22 +540,27 @@ export function executeRemedy(remedy: Remedy): void {
 }
 
 /** «Запустить демона»: спавн pogrebok-daemon, затем подключение и sync. */
-async function onStartDaemon(): Promise<void> {
+export async function onStartDaemon(): Promise<void> {
   if (daemonApi === null) {
     return;
   }
+  let connected = false;
   try {
     await daemonApi.start();
     await gui().daemonConnect();
     daemonDown = false;
+    connected = true;
   } catch (error) {
     showToast(error instanceof Error ? error.message : String(error));
   }
   await refreshBottles();
+  if (connected) {
+    await ensureApplianceCompatible();
+  }
 }
 
 /** «Остановить демона»: Shutdown — бутылки останавливаются, демон гаснет. */
-async function onDaemonStop(): Promise<void> {
+export async function onDaemonStop(): Promise<void> {
   if (
     !confirmAction(
       "Остановить все бутылки и завершить демона? " +
@@ -478,8 +579,7 @@ async function onDaemonStop(): Promise<void> {
 
 /** Переключение экранов: активный таб + видимость секций. */
 export function switchScreen(screen: string): void {
-  // Сохранённое значение host из прежних версий переводим на общий список.
-  const activeScreen = screen === "host" ? "env" : screen;
+  const activeScreen = screen;
   for (const tab of document.querySelectorAll<HTMLButtonElement>(".tab")) {
     tab.classList.toggle("active", tab.dataset.screen === activeScreen);
   }
@@ -562,6 +662,18 @@ async function onCollectLogs(): Promise<void> {
   }
 }
 
+/** Открывает папку журналов из командной панели или контекстного меню. */
+export async function openLogsDirectory(): Promise<void> {
+  try {
+    const dir = await gui().logsDir();
+    if (revealInDir !== null) {
+      await revealInDir(dir);
+    }
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : String(error));
+  }
+}
+
 /** Подтверждение разрушительных действий; подменяется в тестах. */
 let confirmAction: (message: string) => boolean = (message) =>
   window.confirm(message);
@@ -573,6 +685,103 @@ export function setConfirmAction(fn: (message: string) => boolean): void {
 /**
  * «Обновить аплаенс» / «Сбросить аплаенс»: служебные команды демона.
  */
+function isApplianceIncompatible(message: string): boolean {
+  return message.toLowerCase().includes("апплайенс несовместим");
+}
+
+/**
+ * Остановка своих бутылок → переимпорт → doctor → восстановление активных.
+ * Повторные вызовы присоединяются к текущей операции, а не сносят WSL повторно.
+ */
+async function updateApplianceAndRestore(
+  force: boolean,
+  restartIds: string[],
+  automatic: boolean,
+): Promise<void> {
+  if (applianceUpgrade !== null) {
+    return applianceUpgrade;
+  }
+  const ids = [...new Set(restartIds)];
+  const task = (async () => {
+    showToast(
+      automatic
+        ? "Апплаенс несовместим. Останавливаю бутылки для автоматического обновления…"
+        : "Останавливаю бутылки и обновляю апплаенс…",
+      "success",
+      [],
+      true,
+    );
+    for (const id of ids) {
+      pendingActions.set(id, "stop");
+      renderAll(rowsCache);
+      try {
+        await gui().stopBottle(id);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw new Error(`не удалось остановить бутылку ${id}: ${message}`);
+      } finally {
+        pendingActions.delete(id);
+        renderAll(rowsCache);
+      }
+    }
+
+    showToast("Переустанавливаю апплаенс Погребка…", "success", [], true);
+    const upgraded = await gui().upgradeAppliance(force);
+    const version = upgraded.previous !== null
+      ? `${upgraded.previous} → ${upgraded.current}`
+      : upgraded.current;
+    showToast(
+      `Апплаенс обновлён: ${version}. Проверяю соединение…`,
+      "success",
+      [],
+      true,
+    );
+    const checks = await gui().doctor();
+    renderDoctorChecks(checks);
+    if (checks.some((item) => isApplianceIncompatible(item.detail))) {
+      throw new Error("после обновления апплаенс всё ещё несовместим");
+    }
+    await refreshBottles();
+
+    for (const id of ids) {
+      pendingActions.set(id, "start");
+      renderAll(rowsCache);
+      try {
+        await gui().startBottle(id);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        showToast(
+          `Апплаенс обновлён, но бутылка ${id} не запустилась: ${message}`,
+          "error",
+          remediesForText(message, id),
+        );
+      } finally {
+        pendingActions.delete(id);
+        renderAll(rowsCache);
+      }
+    }
+    showToast(`Апплаенс обновлён: ${version}`, "success");
+  })();
+  applianceUpgrade = task;
+  try {
+    await task;
+  } finally {
+    applianceUpgrade = null;
+  }
+}
+
+/** Автообновление только при фактической несовместимости, не при каждом старте. */
+async function ensureApplianceCompatible(): Promise<void> {
+  try {
+    const checks = await gui().doctor();
+    if (checks.some((item) => isApplianceIncompatible(item.detail))) {
+      await updateApplianceAndRestore(false, activeBottleIds(), true);
+    }
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : String(error));
+  }
+}
+
 async function onApplianceUpgrade(force: boolean): Promise<void> {
   if (
     force &&
@@ -583,29 +792,12 @@ async function onApplianceUpgrade(force: boolean): Promise<void> {
   ) {
     return;
   }
-  const args = force
-    ? ["--json", "upgrade", "--force"]
-    : ["--json", "upgrade"];
   try {
-    const { runBottleReply } = await import("./ipc");
-    const reply = await runBottleReply(args);
-    if ("Upgraded" in reply) {
-      const { previous, current } = reply.Upgraded;
-      showToast(
-        previous !== null
-          ? `Аплаенс обновлён: версия ${previous} → ${current}`
-          : `Аплаенс обновлён: версия ${current}`,
-        "success",
-      );
-    } else if ("Error" in reply) {
-      showToast(reply.Error.message);
-    } else {
-      showToast("Неожиданный ответ демона на upgrade");
-    }
+    await updateApplianceAndRestore(force, activeBottleIds(), false);
   } catch (error) {
     showToast(error instanceof Error ? error.message : String(error));
+    await loadDoctor().catch(() => undefined);
   }
-  await loadDoctor().catch(() => undefined);
 }
 
 /** Экспорт переносимого файла: предупреждаем, что встроенные ключи сохраняются. */
@@ -683,6 +875,7 @@ function openEditorWindow(id: string | null, state: string | null): void {
  * watchdog. `once: true` — только обработчики (тесты), без интервала.
  */
 export function mountApp(options?: { once?: boolean }): { noop: boolean } {
+  mountOtpDialog();
   for (const tab of document.querySelectorAll<HTMLButtonElement>(".tab")) {
     tab.addEventListener("click", () => {
       switchScreen(tab.dataset.screen ?? "env");
@@ -692,6 +885,11 @@ export function mountApp(options?: { once?: boolean }): { noop: boolean } {
     .querySelector<HTMLButtonElement>("#create-open")
     ?.addEventListener("click", () => {
       openEditorWindow(null, null);
+    });
+  document
+    .querySelector<HTMLButtonElement>("#import-bottle-open")
+    ?.addEventListener("click", () => {
+      void performNewBottleImport();
     });
   document
     .querySelector<HTMLButtonElement>("#settings-profiles-export")
@@ -728,11 +926,7 @@ export function mountApp(options?: { once?: boolean }): { noop: boolean } {
   // разблокировки не меняем: автоматический resize мог увести его за экран.
   void restoreWindowState(gui())
     .then((savedTab) => {
-      if (
-        savedTab === "env" ||
-        savedTab === "host" ||
-        savedTab === "doctor"
-      ) {
+      if (savedTab === "env" || savedTab === "doctor") {
         switchScreen(savedTab);
       }
     })
@@ -764,16 +958,7 @@ export function mountApp(options?: { once?: boolean }): { noop: boolean } {
     .querySelector<HTMLButtonElement>("#logs-open-dir")
     ?.addEventListener("click", () => {
       // «Открыть папку логов» — всегда доступна (спека §3.4).
-      void gui()
-        .logsDir()
-        .then((dir) => {
-          if (revealInDir !== null) {
-            void revealInDir(dir);
-          }
-        })
-        .catch((error: unknown) => {
-          showToast(error instanceof Error ? error.message : String(error));
-        });
+      void openLogsDirectory();
     });
   document
     .querySelector<HTMLButtonElement>("#appliance-upgrade")
@@ -800,6 +985,32 @@ export function mountApp(options?: { once?: boolean }): { noop: boolean } {
     ?.addEventListener("click", () => {
       switchScreen("doctor");
     });
+
+  const appRoot = document.querySelector<HTMLElement>("#app");
+  if (appRoot !== null) {
+    mountAppContextMenu(appRoot, {
+      onCreate: () => openEditorWindow(null, null),
+      onImport: () => {
+        void performNewBottleImport();
+      },
+      onRefresh: () => {
+        void refreshBottles();
+        void daemonWatchdog();
+      },
+      onDoctor: () => switchScreen("doctor"),
+      onSettings: openSettingsDialog,
+      onLogs: () => {
+        void openLogsDirectory();
+      },
+      onDaemonStart: () => {
+        void onStartDaemon();
+      },
+      onDaemonStop: () => {
+        void onDaemonStop();
+      },
+    }, () => daemonDown);
+  }
+
   // Первичное наполнение: список из БД (демон не нужен), затем попытка
   // подключения к демону (упавший — не блокирует список).
   void refreshBottles().then(async () => {
@@ -807,6 +1018,7 @@ export function mountApp(options?: { once?: boolean }): { noop: boolean } {
       await gui().daemonConnect();
       daemonDown = false;
       remerge();
+      await ensureApplianceCompatible();
     } catch (error) {
       if (isDaemonDown(error)) {
         daemonDown = true;

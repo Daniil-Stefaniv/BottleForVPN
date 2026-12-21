@@ -263,6 +263,18 @@ async fn control_request(
     client.request(req).await
 }
 
+/// Длительный control-запрос: запуск может ждать интерактивный OTP.
+async fn control_request_with_timeout(
+    token: &str,
+    req: bottle_core::ipc::GuiRequest,
+    timeout: std::time::Duration,
+) -> Result<bottle_core::ipc::GuiReply, String> {
+    let client = daemon_client::DaemonClient::new()
+        .ok_or_else(|| "каталог данных недоступен".to_string())?;
+    client.connect(token).await?;
+    client.request_with_timeout(req, timeout).await
+}
+
 /// Разблокированное хранилище из состояния (иначе понятная ошибка).
 fn unlocked_vault<'a>(
     vault: &'a tauri::State<'a, VaultState>,
@@ -328,9 +340,10 @@ async fn start_bottle(
     let mut ctx = serde_json::Map::new();
     ctx.insert("id".to_string(), id.into());
     let _ = log.emit("bottle.start.requested", ctx);
-    match control_request(
+    match control_request_with_timeout(
         &daemon.token(),
         bottle_core::ipc::GuiRequest::StartBottle { id: id.to_string() },
+        std::time::Duration::from_secs(10 * 60),
     )
     .await?
     {
@@ -353,6 +366,50 @@ async fn stop_bottle(
     match control_request(
         &daemon.token(),
         bottle_core::ipc::GuiRequest::StopBottle { id: id.to_string() },
+    )
+    .await?
+    {
+        bottle_core::ipc::GuiReply::Ok => Ok(()),
+        bottle_core::ipc::GuiReply::Error { message } => Err(message),
+        other => Err(format!("неожиданный ответ демона: {other:?}")),
+    }
+}
+
+/// Ответ на фактический запрос второго фактора Linux VPN-клиента.
+/// Код существует только в памяти и не пишется в журнал GUI.
+#[tauri::command]
+async fn submit_otp(
+    daemon: tauri::State<'_, DaemonHandle>,
+    id: String,
+    request_id: u64,
+    code: String,
+) -> Result<(), String> {
+    match control_request(
+        &daemon.token(),
+        bottle_core::ipc::GuiRequest::SubmitOtp {
+            id,
+            request_id,
+            code: bottle_core::protocol::OtpCode::new(code),
+        },
+    )
+    .await?
+    {
+        bottle_core::ipc::GuiReply::Ok => Ok(()),
+        bottle_core::ipc::GuiReply::Error { message } => Err(message),
+        other => Err(format!("неожиданный ответ демона: {other:?}")),
+    }
+}
+
+/// Отмена текущего challenge; незавершённый запуск бутылки отменяется.
+#[tauri::command]
+async fn cancel_otp(
+    daemon: tauri::State<'_, DaemonHandle>,
+    id: String,
+    request_id: u64,
+) -> Result<(), String> {
+    match control_request(
+        &daemon.token(),
+        bottle_core::ipc::GuiRequest::CancelOtp { id, request_id },
     )
     .await?
     {
@@ -416,6 +473,52 @@ async fn daemon_stats(
         bottle_core::ipc::GuiReply::Stats(stats) => Ok(*stats),
         bottle_core::ipc::GuiReply::Error { message } => Err(message),
         other => Err(format!("неожиданный ответ демона: {other:?}")),
+    }
+}
+
+/// Диагностика напрямую через authenticated GUI-канал, без внешнего CLI.
+#[tauri::command]
+async fn doctor(
+    daemon: tauri::State<'_, DaemonHandle>,
+) -> Result<Vec<bottle_core::ipc::CheckItem>, String> {
+    match control_request_with_timeout(
+        &daemon.token(),
+        bottle_core::ipc::GuiRequest::Doctor,
+        std::time::Duration::from_secs(60),
+    )
+    .await?
+    {
+        bottle_core::ipc::GuiReply::DoctorReport { items } => Ok(items),
+        bottle_core::ipc::GuiReply::Error { message } => Err(message),
+        other => Err(format!("неожиданный ответ демона на doctor: {other:?}")),
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+struct ApplianceUpgradeReply {
+    previous: Option<String>,
+    current: String,
+}
+
+/// Обновление апплаенса по GUI-каналу. Остановкой и последующим
+/// восстановлением бутылок управляет общий сценарий в TypeScript.
+#[tauri::command]
+async fn upgrade_appliance(
+    daemon: tauri::State<'_, DaemonHandle>,
+    force: bool,
+) -> Result<ApplianceUpgradeReply, String> {
+    match control_request_with_timeout(
+        &daemon.token(),
+        bottle_core::ipc::GuiRequest::Upgrade { force },
+        std::time::Duration::from_secs(5 * 60),
+    )
+    .await?
+    {
+        bottle_core::ipc::GuiReply::Upgraded { previous, current } => {
+            Ok(ApplianceUpgradeReply { previous, current })
+        }
+        bottle_core::ipc::GuiReply::Error { message } => Err(message),
+        other => Err(format!("неожиданный ответ демона на upgrade: {other:?}")),
     }
 }
 
@@ -507,6 +610,9 @@ struct SaveBottleArgs {
     is_edit: bool,
     // env:
     protocol: Option<bottle_core::profile::TunnelProtocol>,
+    /// Linux-клиент может запросить дополнительный одноразовый код.
+    #[serde(default)]
+    otp: bool,
     /// Файл конфига, выбранный пользователем; имеет приоритет над формой.
     config_path: Option<String>,
     /// Текст из универсального конструктора; `None` при edit — прежний из БД.
@@ -610,6 +716,12 @@ fn build_full_profile(
             let protocol = args
                 .protocol
                 .unwrap_or(bottle_core::profile::TunnelProtocol::WireGuard);
+            if args.otp && !protocol.supports_otp() {
+                return Err(
+                    "интерактивный второй фактор пока поддерживается только OpenVPN/Pritunl"
+                        .to_string(),
+                );
+            }
             // Правка без нового файла: имя и текст конфига — прежние.
             let previous = existing.and_then(|full| match &full.profile.vpn {
                 VpnConfig::Env { config, .. } => Some((config.clone(), full.config_text.clone())),
@@ -648,6 +760,7 @@ fn build_full_profile(
                 VpnConfig::Env {
                     protocol,
                     config: config_name,
+                    otp: args.otp,
                 },
                 Some(text),
             )
@@ -919,6 +1032,18 @@ fn export_profiles(vault: tauri::State<'_, VaultState>, path: &str) -> Result<us
         .export_profiles(std::path::Path::new(path))
 }
 
+/// Экспорт одной бутылки в переносимый JSON без логинов, паролей и PIN.
+#[tauri::command]
+fn export_bottle(vault: tauri::State<'_, VaultState>, id: &str, path: &str) -> Result<(), String> {
+    if id.trim().is_empty() || path.trim().is_empty() {
+        return Err("укажите бутылку и файл для экспорта".to_string());
+    }
+    unlocked_vault(&vault)?
+        .as_ref()
+        .expect("проверено выше")
+        .export_bottle(id, std::path::Path::new(path))
+}
+
 /// Импорт JSON. Первый вызов с конфликтами только возвращает их список;
 /// повтор с `overwrite=true` атомарно обновляет профили, сохраняя локальные
 /// VPN/RDP-секреты. Демону отправляется полная свежая синхронизация.
@@ -951,6 +1076,36 @@ async fn import_profiles(
         );
     }
     Ok(outcome)
+}
+
+/// Импорт новой бутылки из JSON ровно с одним профилем. Существующие id
+/// не перезаписываются; после создания демон получает полную синхронизацию.
+#[tauri::command]
+async fn import_new_bottle(
+    app: tauri::AppHandle,
+    daemon: tauri::State<'_, DaemonHandle>,
+    vault: tauri::State<'_, VaultState>,
+    path: &str,
+) -> Result<String, String> {
+    let id = unlocked_vault(&vault)?
+        .as_ref()
+        .expect("проверено выше")
+        .import_new_bottle(std::path::Path::new(path))?;
+    let profiles = unlocked_vault(&vault)?
+        .as_ref()
+        .expect("проверено выше")
+        .all_full()?;
+    if let Some(client) = daemon_client::DaemonClient::new() {
+        if let Ok(()) = client.connect(&daemon.token()).await {
+            let _ = client.sync_all(profiles).await;
+        }
+    }
+    use tauri::Emitter as _;
+    let _ = app.emit(
+        "bottles-changed",
+        serde_json::json!({ "action": "imported", "id": id }),
+    );
+    Ok(id)
 }
 
 /// Импорт VPN-конфига или JSON-профиля в конкретную строку. Предпросмотр без
@@ -1230,16 +1385,22 @@ fn main() {
             daemon_connect,
             start_bottle,
             stop_bottle,
+            submit_otp,
+            cancel_otp,
             launch_rdp,
             stop_daemon,
             daemon_stats,
+            doctor,
+            upgrade_appliance,
             update_credentials,
             update_bottle_credentials,
             editor_context,
             get_bottle,
             save_bottle,
             export_profiles,
+            export_bottle,
             import_profiles,
+            import_new_bottle,
             import_bottle,
             delete_bottle,
             open_editor,
@@ -1342,6 +1503,7 @@ mod tests {
             kind: BottleKind::Env,
             is_edit: false,
             protocol: Some(TunnelProtocol::WireGuard),
+            otp: false,
             config_path: Some(r"C:\vpn\wg-office.conf".to_string()),
             config_text: None,
             client: None,
@@ -1375,7 +1537,8 @@ mod tests {
             full.profile.vpn,
             VpnConfig::Env {
                 protocol: TunnelProtocol::WireGuard,
-                config: "wg-office.conf".to_string()
+                config: "wg-office.conf".to_string(),
+                otp: false,
             }
         );
         assert_eq!(
@@ -1386,6 +1549,34 @@ mod tests {
         assert_eq!(full.profile.expose.forwards[0].listen, 0);
         assert_eq!(full.profile.expose.dns, Some("10.20.30.1".parse().unwrap()));
         assert!(full.credentials.is_none());
+    }
+
+    #[test]
+    fn build_openvpn_persists_interactive_otp_flag() {
+        let mut args = args_env();
+        args.protocol = Some(TunnelProtocol::OpenVpn);
+        args.config_path = None;
+        args.config_text = Some("client\nauth-user-pass\n".to_string());
+        args.otp = true;
+
+        let full = build_full_profile(&args, None, |_| unreachable!()).unwrap();
+        assert!(matches!(
+            full.profile.vpn,
+            VpnConfig::Env {
+                protocol: TunnelProtocol::OpenVpn,
+                otp: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn build_rejects_interactive_otp_for_other_protocols() {
+        let mut args = args_env();
+        args.otp = true;
+
+        let error = build_full_profile(&args, None, |_| unreachable!()).unwrap_err();
+        assert!(error.contains("только OpenVPN/Pritunl"), "{error}");
     }
 
     #[test]
@@ -1404,6 +1595,7 @@ mod tests {
             VpnConfig::Env {
                 protocol: TunnelProtocol::OpenConnect,
                 config: "openconnect.conf".to_string(),
+                otp: false,
             }
         );
     }
@@ -1452,7 +1644,8 @@ mod tests {
             full.profile.vpn,
             VpnConfig::Env {
                 protocol: TunnelProtocol::WireGuard,
-                config: "wg-office.conf".to_string()
+                config: "wg-office.conf".to_string(),
+                otp: false,
             }
         );
         assert_eq!(full.profile.name, "Переименованная");

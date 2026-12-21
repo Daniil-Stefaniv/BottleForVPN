@@ -54,9 +54,9 @@ pub fn resolve_bottle_path() -> PathBuf {
 /// Имя файла CLI на текущей платформе.
 fn bottle_binary_name() -> &'static str {
     if cfg!(windows) {
-        "bottle.exe"
+        "pogrebok.exe"
     } else {
-        "bottle"
+        "pogrebok"
     }
 }
 
@@ -182,6 +182,18 @@ mod tests {
         )
         .await;
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn cli_binary_uses_current_pogrebok_name() {
+        assert_eq!(
+            bottle_binary_name(),
+            if cfg!(windows) {
+                "pogrebok.exe"
+            } else {
+                "pogrebok"
+            }
+        );
     }
 
     /// Переменная окружения переопределяет путь к bottle (dev/тесты);

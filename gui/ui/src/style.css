@@ -18,6 +18,7 @@
   --primary-fg: #ffffff;
   --danger: #dc2626;
   --danger-bg: #fef2f2;
+  --rdp: #ea580c;
 
   --state-up: #16a34a;
   --state-transit: #d97706;
@@ -199,6 +200,62 @@ select:focus-visible,
 button:focus-visible {
   outline: 2px solid var(--primary);
   outline-offset: 1px;
+}
+
+/* Единый кастомный чекбокс: нативный input сохраняет клавиатуру и доступность. */
+input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-grid;
+  place-content: center;
+  flex: 0 0 18px;
+  width: 18px;
+  min-width: 18px;
+  height: 18px;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--fg-muted);
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+input[type="checkbox"]::before {
+  content: "";
+  width: 5px;
+  height: 9px;
+  margin-top: -2px;
+  border: solid var(--primary-fg);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg) scale(0);
+  transition: transform 120ms ease-in-out;
+}
+
+input[type="checkbox"]:checked {
+  border-color: var(--primary);
+  background: var(--primary);
+}
+
+input[type="checkbox"]:checked::before {
+  transform: rotate(45deg) scale(1);
+}
+
+input[type="checkbox"]:hover:not(:disabled) {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 14%, transparent);
+}
+
+input[type="checkbox"]:focus-visible {
+  outline-offset: 2px;
+}
+
+input[type="checkbox"]:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 input[aria-invalid="true"] {
@@ -739,7 +796,8 @@ button.copy {
 
 /* ── Диалог авторизации VPN (auth-user-pass) ────────────────────── */
 
-#creds-dialog {
+#creds-dialog,
+#otp-dialog {
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 1.25rem;
@@ -749,16 +807,19 @@ button.copy {
   color: var(--fg);
 }
 
-#creds-dialog::backdrop {
+#creds-dialog::backdrop,
+#otp-dialog::backdrop {
   background: rgb(0 0 0 / 0.4);
 }
 
-#creds-dialog h2 {
+#creds-dialog h2,
+#otp-dialog h2 {
   margin: 0 0 0.35rem;
   font-size: 1.05rem;
 }
 
-#creds-dialog .field {
+#creds-dialog .field,
+#otp-dialog .field {
   margin-top: 0.75rem;
 }
 
@@ -777,7 +838,15 @@ button.copy {
   margin-top: 0.75rem;
 }
 
-#creds-error {
+#otp-dialog .otp-prompt {
+  margin: 0.9rem 0 0;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+#creds-error,
+#otp-error {
   margin-top: 0.75rem;
   padding: 0.55rem 0.8rem;
   border: 1px solid var(--danger);
@@ -1065,7 +1134,7 @@ button.copy {
 
 .grid-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 86px 64px 74px 76px 86px 110px;
+  grid-template-columns: minmax(0, 1fr) 100px 78px 84px 40px;
   gap: 6px;
   align-items: center;
   padding: 0.4rem 0.55rem;
@@ -1088,10 +1157,51 @@ button.copy {
 }
 
 .grid-main {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.grid-main-text {
   display: flex;
   flex-direction: column;
   gap: 1px;
   min-width: 0;
+}
+
+.grid-bottle-dot {
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--state-stopped);
+  border-radius: 50%;
+  background: var(--bg-accent);
+  box-shadow: 0 0 0 2px var(--bg);
+  transition: background-color 220ms ease, border-color 220ms ease, box-shadow 220ms ease;
+}
+
+.grid-bottle-dot-up {
+  border-color: var(--state-up);
+  background: var(--state-up);
+  box-shadow: 0 0 0 2px var(--bg), 0 0 8px color-mix(in srgb, var(--state-up) 45%, transparent);
+}
+
+.grid-bottle-dot-starting,
+.grid-bottle-dot-stopping {
+  border-color: var(--state-transit);
+  background: var(--state-transit);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+.grid-bottle-dot-degraded {
+  border-color: var(--state-degraded);
+  background: var(--state-degraded);
+}
+
+.grid-bottle-dot-failed {
+  border-color: var(--state-failed);
+  background: var(--state-failed);
 }
 
 .grid-name {
@@ -1114,11 +1224,19 @@ button.copy {
   text-align: center;
 }
 
-/* Пилюля состояния: компактная, фиксированной колонки. */
+/* Пилюля состояния повторяет высоту и отступы соседних кнопок. */
 .pill {
-  font-size: 0.68rem;
-  padding: 2px 0;
-  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 30px;
+  padding: 0.28rem 0.4rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  font-size: 0.8rem;
+  font-weight: 600;
+  line-height: 1.2;
   text-align: center;
   white-space: nowrap;
   overflow: hidden;
@@ -1148,6 +1266,11 @@ button.copy {
 /* Кнопки строки сетки: старт/стоп акцентные, служебные нейтральные. */
 .grid-btn,
 .grid-row [data-role="action"] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 30px;
   font: inherit;
   font-size: 0.76rem;
   padding: 0.28rem 0.4rem;
@@ -1157,6 +1280,18 @@ button.copy {
   color: var(--fg);
   cursor: pointer;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background-color 170ms ease, border-color 170ms ease, color 170ms ease, filter 170ms ease, transform 170ms ease;
+}
+
+.grid-btn .row-menu-icon {
+  width: 15px;
+  height: 15px;
+}
+
+.grid-btn-label {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -1172,9 +1307,21 @@ button.copy {
   font-weight: 600;
 }
 
+.grid-row [data-role="action"].go:hover:not([disabled]) {
+  border-color: var(--state-up);
+  background: var(--state-up);
+  color: #ffffff;
+}
+
 .grid-row [data-role="action"].halt {
   border-color: var(--danger);
   color: var(--danger);
+}
+
+.grid-row [data-role="action"].halt:hover:not([disabled]) {
+  border-color: var(--danger);
+  background: var(--danger);
+  color: #ffffff;
 }
 
 .grid-row [data-role="action"].off,
@@ -1186,6 +1333,164 @@ button.copy {
 .grid-row [data-role="action"][disabled],
 .grid-btn[disabled] {
   pointer-events: none;
+}
+
+/* RDP — отдельное оранжевое действие: контур, заливка по hover и
+ * постоянная заливка после успешного запуска MSTSC из Погребка. */
+.grid-row [data-role="rdp"] {
+  border-color: var(--rdp);
+  color: var(--rdp);
+}
+
+.grid-row [data-role="rdp"]:not([disabled]):hover,
+.grid-row [data-role="rdp"].rdp-active {
+  border-color: var(--rdp);
+  background: var(--rdp);
+  color: #ffffff;
+}
+
+.grid-row [data-role="rdp"].rdp-active:hover {
+  filter: brightness(0.94);
+}
+
+/* Выпадающие действия строки: одна шестерёнка вместо четырёх кнопок. */
+.row-settings {
+  position: relative;
+  width: 40px;
+}
+
+.row-settings-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 30px;
+  padding: 0;
+  list-style: none;
+  user-select: none;
+}
+
+.row-settings-toggle::-webkit-details-marker {
+  display: none;
+}
+
+.row-settings[open] .row-settings-toggle,
+.row-settings-toggle:hover {
+  background: var(--bg-accent);
+  border-color: var(--fg-muted);
+}
+
+.row-settings-menu {
+  position: absolute;
+  z-index: 80;
+  top: calc(100% + 6px);
+  right: 0;
+  display: grid;
+  min-width: 190px;
+  padding: 5px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  box-shadow: 0 10px 28px rgb(0 0 0 / 18%);
+  animation: row-menu-in 120ms ease-out;
+}
+
+.row-menu-item {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 8px 9px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  font-size: 0.8rem;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.row-menu-item:hover,
+.row-menu-item:focus-visible {
+  background: var(--bg-accent);
+  outline: none;
+}
+
+.row-menu-icon {
+  width: 17px;
+  height: 17px;
+  flex-shrink: 0;
+}
+
+@keyframes row-menu-in {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+/* ПКМ по главному окну: компактное меню частых действий. */
+.app-context-menu {
+  position: fixed;
+  z-index: 200;
+  display: grid;
+  min-width: 220px;
+  padding: 5px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow: 0 14px 36px rgb(0 0 0 / 24%);
+  animation: row-menu-in 120ms ease-out;
+}
+
+.app-context-menu[hidden] {
+  display: none;
+}
+
+.app-context-item {
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg);
+  font-size: 0.82rem;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.app-context-item:hover,
+.app-context-item:focus-visible {
+  background: var(--bg-accent);
+  outline: none;
+}
+
+.app-context-item.danger {
+  color: var(--danger);
+}
+
+.app-context-separator {
+  height: 1px;
+  margin: 4px 5px;
+  background: var(--border);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .grid-btn,
+  .grid-row [data-role="action"],
+  .grid-bottle-dot,
+  #cmdbar button,
+  input[type="checkbox"],
+  input[type="checkbox"]::before {
+    transition: none;
+  }
+
+  .app-context-menu,
+  .row-settings-menu {
+    animation: none;
+  }
 }
 
 /* ── Командная панель демона (0.3) ────────────────────────────── */
@@ -1215,6 +1520,7 @@ button.copy {
   background: var(--bg);
   color: var(--fg);
   cursor: pointer;
+  transition: background-color 170ms ease, border-color 170ms ease, color 170ms ease, filter 170ms ease;
 }
 
 #cmdbar button:hover {
@@ -1224,6 +1530,24 @@ button.copy {
 #cmdbar button.danger {
   border-color: var(--danger);
   color: var(--danger);
+}
+
+#cmd-daemon-start {
+  border-color: var(--state-up);
+  color: var(--state-up);
+  font-weight: 600;
+}
+
+#cmd-daemon-start:hover:not(:disabled) {
+  border-color: var(--state-up);
+  background: var(--state-up);
+  color: #ffffff;
+}
+
+#cmd-daemon-stop:hover:not(:disabled) {
+  border-color: var(--danger);
+  background: var(--danger);
+  color: #ffffff;
 }
 
 #cmd-status {
@@ -1358,42 +1682,19 @@ button.copy {
   cursor: default;
 }
 
-/* Переключатель типа бутылки (seg env/host). */
-.seg {
-  display: flex;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  overflow: hidden;
-}
-
-.seg-btn {
-  flex: 1;
-  font: inherit;
-  font-size: 0.8rem;
-  padding: 0.4rem 0.3rem;
-  border: none;
-  background: var(--bg);
-  color: var(--fg-muted);
-  cursor: pointer;
-}
-
-.seg-btn + .seg-btn {
-  border-left: 1px solid var(--border);
-}
-
-.seg-btn.on {
-  background: var(--primary);
-  color: var(--primary-fg);
-  font-weight: 600;
-}
-
-/* Чекбокс «сохранить логин и пароль». */
+/* Подпись начинается сразу после чекбокса, включая многострочные варианты. */
 .chk-row {
   display: flex;
-  align-items: center;
-  gap: 0.45rem;
+  align-items: flex-start;
+  gap: 0.6rem;
   font-size: 0.85rem;
+  font-weight: 400;
+  line-height: 1.45;
   cursor: pointer;
+}
+
+.chk-row input[type="checkbox"] {
+  margin-top: 0.08rem;
 }
 
 /* ── Диагностика: статус-карты и живая консоль (0.3, Task 17) ──── */

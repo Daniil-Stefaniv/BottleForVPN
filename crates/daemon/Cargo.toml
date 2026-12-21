@@ -42,6 +42,8 @@ socket2 = "0.6"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_Networking_WinSock"] }
 
 [dev-dependencies]
+# Виртуальные часы для проверки 120-секундного OTP-таймаута без ожидания.
+tokio = { version = "1", features = ["test-util"] }
 # Тесты хранилища и диспетчера работают во временных каталогах.
 tempfile = "3"
 # Тесты ретеншна журналов ставят файлам mtime «31 день назад».

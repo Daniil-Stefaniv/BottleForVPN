@@ -138,11 +138,20 @@ pub async fn handle_request(state: &AgentState, req: AgentRequest) -> AgentReply
         _ if !state.authed.load(Ordering::SeqCst) => {
             error_reply(err::AUTH, "сначала Hello с корректным токеном")
         }
-        AgentRequest::Up(args) => state.bottles.up(args).await,
+        AgentRequest::Up(args) => state.bottles.start(args).await,
         AgentRequest::Down { id, instance } => state.bottles.down(&id, instance).await,
         AgentRequest::Status { id } => AgentReply::Status {
             bottles: state.bottles.status(id.as_deref()),
         },
+        AgentRequest::SubmitOtp {
+            id,
+            request_id,
+            code,
+        } => state.bottles.submit_otp(&id, request_id, code).await,
+        AgentRequest::CancelOtp { id, request_id } => {
+            state.bottles.cancel_otp(&id, request_id).await
+        }
+        AgentRequest::PollOtp { id } => state.bottles.poll_otp(&id),
         AgentRequest::Shutdown => AgentReply::Ok,
     }
 }
@@ -301,6 +310,7 @@ mod tests {
             instance: 0,
             username: None,
             password: None,
+            otp: false,
         }
     }
 

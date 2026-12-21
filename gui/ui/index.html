@@ -17,6 +17,9 @@
         <button id="create-open" type="button" title="Новая бутылка">
           + Создать бутылку
         </button>
+        <button id="import-bottle-open" type="button" title="Создать бутылку из JSON с одним профилем">
+          Импорт бутылки
+        </button>
         <button id="settings-open" type="button" title="Настройки (Ctrl+,)">
           ⚙ Настройки
         </button>
@@ -24,7 +27,7 @@
 
       <section id="screen-bottles" class="screen screen-grid">
         <div class="grid-row grid-head">
-          <span>Бутылка</span><span>Статус</span><span></span><span></span><span></span><span></span><span></span>
+          <span>Бутылка</span><span>Статус</span><span></span><span></span><span></span>
         </div>
         <div id="bottle-grid"></div>
         <p id="grid-empty" class="muted" hidden>
@@ -214,6 +217,37 @@
           <div class="form-actions">
             <button type="submit" id="creds-submit" class="primary">Сохранить</button>
             <button type="button" id="creds-cancel">Отмена</button>
+          </div>
+        </form>
+      </dialog>
+
+      <!-- Фактический challenge Linux VPN-клиента; код существует только в памяти. -->
+      <dialog id="otp-dialog" aria-labelledby="otp-title">
+        <form id="otp-form">
+          <h2 id="otp-title">Требуется одноразовый код</h2>
+          <p class="section-hint">
+            Бутылка «<span id="otp-bottle-id"></span>» · OpenVPN/Pritunl внутри Linux.
+          </p>
+          <p id="otp-prompt" class="otp-prompt"></p>
+          <div class="field">
+            <label for="otp-code">Одноразовый код или ответ на запрос</label>
+            <input
+              id="otp-code"
+              type="password"
+              autocomplete="one-time-code"
+              autocapitalize="off"
+              spellcheck="false"
+              maxlength="256"
+            />
+            <p class="field-hint">
+              Код не сохраняется, не попадает в экспорт и журнал. При новом запросе
+              клиента появится новое окно.
+            </p>
+          </div>
+          <p id="otp-error" role="alert" hidden></p>
+          <div class="form-actions">
+            <button type="submit" id="otp-submit" class="primary">Передать код</button>
+            <button type="button" id="otp-cancel">Отменить подключение</button>
           </div>
         </form>
       </dialog>

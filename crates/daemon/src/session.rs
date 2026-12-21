@@ -154,6 +154,13 @@ async fn run_subscription<R, W>(
                 return;
             }
         }
+        // Как и runtime, ожидающий вопрос не должен зависеть от того,
+        // была ли GUI-подписка активна в момент исходного broadcast.
+        for event in manager.otp_snapshot().await {
+            if send_value(write_half, &event).await.is_err() {
+                return;
+            }
+        }
     }
     loop {
         tokio::select! {
@@ -284,6 +291,28 @@ pub(crate) async fn gui_dispatch(
                 message: MANAGER_NOT_WIRED.to_string(),
             },
         },
+        GuiRequest::SubmitOtp {
+            id,
+            request_id,
+            code,
+        } => match &daemon.manager {
+            Some(manager) => match manager.submit_otp(&id, request_id, code).await {
+                Ok(()) => GuiReply::Ok,
+                Err(message) => GuiReply::Error { message },
+            },
+            None => GuiReply::Error {
+                message: MANAGER_NOT_WIRED.to_string(),
+            },
+        },
+        GuiRequest::CancelOtp { id, request_id } => match &daemon.manager {
+            Some(manager) => match manager.cancel_otp(&id, request_id).await {
+                Ok(()) => GuiReply::Ok,
+                Err(message) => GuiReply::Error { message },
+            },
+            None => GuiReply::Error {
+                message: MANAGER_NOT_WIRED.to_string(),
+            },
+        },
         GuiRequest::Shutdown => {
             emit(daemon, "daemon.shutdown", serde_json::Map::new());
             if let Some(manager) = &daemon.manager {
@@ -311,6 +340,23 @@ pub(crate) async fn gui_dispatch(
                 message: MANAGER_NOT_WIRED.to_string(),
             },
         },
+        GuiRequest::Upgrade { force } => {
+            match crate::pipe::dispatch(
+                daemon,
+                shutdown,
+                bottle_core::ipc::CliRequest::Upgrade { force },
+            )
+            .await
+            {
+                CliReply::Upgraded { previous, current } => {
+                    GuiReply::Upgraded { previous, current }
+                }
+                CliReply::Error { message } => GuiReply::Error { message },
+                other => GuiReply::Error {
+                    message: format!("неожиданный ответ на обновление апплаенса: {other:?}"),
+                },
+            }
+        }
         GuiRequest::LogsExport { dest } => {
             let profiles = registry_profiles(daemon);
             match crate::export::export_logs(
@@ -431,6 +477,7 @@ mod tests {
                 vpn: VpnConfig::Env {
                     protocol: TunnelProtocol::WireGuard,
                     config: format!("{id}.conf"),
+                    otp: false,
                 },
                 expose: ExposeConfig {
                     socks5: 0,

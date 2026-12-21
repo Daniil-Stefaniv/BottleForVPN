@@ -17,6 +17,7 @@ import { mountEditor, setEditorHost } from "./editor";
 import type {
   BottleEditorDataWire,
   BottleListRowWire,
+  CheckItem,
   DaemonStatsWire,
   SaveBottleArgsWire,
 } from "./ipc";
@@ -34,7 +35,7 @@ const DEMO_PASSWORD = "demo";
 /** In-memory «meta» демо-хранилища (ui.* настройки окна). */
 const DEMO_SETTINGS = new Map<string, string>();
 
-/** Профили демо-«БД»: два env (WireGuard/OpenVPN) и legacy host-клиент. */
+/** Профили демо-«БД»: Linux-бутылки WireGuard и OpenVPN. */
 const PROFILES: BottleListRowWire[] = [
   {
     id: "office-a",
@@ -55,13 +56,6 @@ const PROFILES: BottleListRowWire[] = [
     name: "Тестовый контур",
     kind: "env",
     protocol: "openvpn",
-    has_credentials: false,
-  },
-  {
-    id: "legacy-ac",
-    name: "Legacy Cisco AnyConnect",
-    kind: "host",
-    protocol: null,
     has_credentials: false,
   },
 ];
@@ -94,7 +88,6 @@ const runtime = new Map<string, DemoRuntime>([
       forwards: [],
     },
   ],
-  ["legacy-ac", { state: "stopped", detail: null, socks5: null, forwards: [] }],
 ]);
 
 /** Данные редактора для демо-бутылок (getBottle в overlay-режиме). */
@@ -158,27 +151,6 @@ const DEMO_EDITOR = new Map<string, BottleEditorDataWire>([
       config_text: "client\ndev tun\nproto udp\nremote vpn-test.example.com 1194\n",
     },
   ],
-  [
-    "legacy-ac",
-    {
-      profile: {
-        id: "legacy-ac",
-        name: "Legacy Cisco AnyConnect",
-        kind: "host",
-        vpn: {
-          client: "C:\\vpn\\anyconnect.exe",
-          endpoints: ["vpn.legacy.example.com"],
-        },
-        expose: { socks5: 0, forwards: [], dns: null, launch: null },
-      },
-      has_credentials: false,
-      vpn_username: null,
-      has_config: false,
-      has_rdp_credentials: false,
-      rdp_username: null,
-      config_text: null,
-    },
-  ],
 ]);
 
 /** Демон «жив» в демо (режим down переводит в false). */
@@ -225,19 +197,14 @@ const STATS: DaemonStatsWire = {
   appliance_version: "0.3.0",
 };
 
-const DOCTOR = {
-  DoctorReport: {
-    items: [
-      { code: "daemon.alive", status: "Ok", detail: "демон pogrebok-daemon отвечает (v0.3.0-demo)" },
-      { code: "wsl.appliance", status: "Ok", detail: "апплайенс Погребка импортирован, rootfs актуален" },
-      { code: "wsl.running", status: "Ok", detail: "виртуальная машина запущена" },
-      { code: "agent.ping", status: "Ok", detail: "bottle-agent внутри VM отвечает за 12 мс" },
-      { code: "ports.conflict", status: "Warn", detail: "порт 13389 занят двумя профилями — при старте обоих будет конфликт" },
-      { code: "svc.routes", status: "Fail", detail: "служба маршрутов pogrebok-svc не установлена — host-бутылки недоступны" },
-      { code: "store.profiles", status: "Ok", detail: "4 профиля в БД, битых записей нет" },
-    ],
-  },
-};
+const DOCTOR_ITEMS: CheckItem[] = [
+  { code: "daemon.alive", status: "Ok", detail: "демон pogrebok-daemon отвечает (v0.3.0-demo)" },
+  { code: "wsl.appliance", status: "Ok", detail: "апплайенс Погребка импортирован, rootfs актуален" },
+  { code: "wsl.running", status: "Ok", detail: "виртуальная машина запущена" },
+  { code: "agent.ping", status: "Ok", detail: "bottle-agent внутри VM отвечает за 12 мс" },
+  { code: "ports.conflict", status: "Warn", detail: "порт 13389 занят двумя профилями — при старте обоих будет конфликт" },
+  { code: "store.profiles", status: "Ok", detail: "3 профиля в БД, битых записей нет" },
+];
 
 /** Подключает демо-мосты и монтирует приложение (точка входа ?demo=1). */
 export function mountDemo(down: boolean, view?: string | null): void {
@@ -270,6 +237,12 @@ export function mountDemo(down: boolean, view?: string | null): void {
         pushState(id);
         pushLog("bottle.up", `бутылка ${id} работает`);
       }, 900);
+    },
+    submitOtp: async (id, requestId) => {
+      handleDaemonEvent({ OtpResolved: { id, request_id: requestId } });
+    },
+    cancelOtp: async (id, requestId) => {
+      handleDaemonEvent({ OtpResolved: { id, request_id: requestId } });
     },
     stopBottle: async (id) => {
       const live = runtime.get(id);
@@ -305,6 +278,8 @@ export function mountDemo(down: boolean, view?: string | null): void {
       }
       return { ...STATS };
     },
+    doctor: async () => DOCTOR_ITEMS.map((item) => ({ ...item })),
+    upgradeAppliance: async () => ({ previous: "4", current: "5-demo" }),
     updateCredentials: async (id) => {
       const profile = PROFILES.find((row) => row.id === id);
       if (profile === undefined) {
@@ -424,6 +399,7 @@ export function mountDemo(down: boolean, view?: string | null): void {
               ? {
                   protocol: args.protocol ?? "wireguard",
                   config: args.config_path ?? `${args.id}.conf`,
+                  otp: args.otp === true,
                 }
               : {
                   client: args.client ?? "",
@@ -453,12 +429,14 @@ export function mountDemo(down: boolean, view?: string | null): void {
       });
     },
     exportProfiles: async () => PROFILES.length,
+    exportBottle: async () => {},
     importProfiles: async () => ({
       created: 0,
       updated: 0,
       requires_confirmation: false,
       conflicts: [],
     }),
+    importNewBottle: async () => "demo-imported",
     importBottle: async () => ({
       kind: "config",
       updated: 1,
@@ -477,12 +455,11 @@ export function mountDemo(down: boolean, view?: string | null): void {
     },
   });
 
-  // CLI-мост нужен только экрану «Диагностика» (doctor/logs) — в 0.3
-  // эти команды служебные и остаются на CLI до Task 19.
+  // CLI-мост нужен только экспорту журналов; doctor/upgrade идут через GuiApi.
   setBottleInvoker(async (args) => {
     const [cmd] = args[0] === "--json" ? args.slice(1) : args;
     if (cmd === "doctor") {
-      return reply(DOCTOR);
+      return reply({ DoctorReport: { items: DOCTOR_ITEMS } });
     }
     if (cmd === "logs") {
       return reply({ Path: "/tmp/pogrebok-logs-demo.zip" });

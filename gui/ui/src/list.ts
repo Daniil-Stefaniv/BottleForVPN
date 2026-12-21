@@ -1,5 +1,6 @@
 // Сетка бутылок главного окна (0.4): бутылка · статус · RDP · старт/стоп ·
-// построчный импорт · изменить · логин и пароль. Merge профилей БД с
+// меню настроек строки (экспорт/импорт, изменение, логин и пароль).
+// Merge профилей БД с
 // рантайм-событиями демона по id; точечное обновление DOM по data-bottle-id
 // (узлы живут между событиями — фокус и hover не сбрасываются).
 
@@ -25,6 +26,8 @@ export interface BottleRow {
   reason?: string;
   socks5: number | null;
   forwards: { port: number; target: string }[];
+  /** MSTSC успешно запущен из Погребка; сбрасывается при остановке бутылки. */
+  rdpLaunched?: boolean;
 }
 
 /** Каноническое имя состояния из проводной формы BottleState. */
@@ -116,6 +119,8 @@ export interface GridHandlers {
   onAction: (id: string, action: BottleAction) => void;
   /** Порт берётся из data-атрибута кнопки при клике, а не из старого DOM-узла. */
   onRdp: (id: string, port: number) => void;
+  /** Экспорт одной бутылки в переносимый JSON без секретов. */
+  onExport: (id: string) => void;
   /** Импорт VPN-конфига или JSON-профиля в эту строку. */
   onImport: (id: string) => void;
   onEdit: (id: string) => void;
@@ -132,7 +137,7 @@ export function rowMeta(row: BottleRow, daemonDown: boolean): string {
   if (row.kind === "env") {
     parts.push(protocolLabel(row.protocol));
   } else {
-    parts.push("Legacy · host-клиент");
+    parts.push("Legacy");
   }
   if (row.socks5 !== null) {
     parts.push(`socks5 :${row.socks5}`);
@@ -178,6 +183,7 @@ export function renderBottleGrid(
   if (grid === null) {
     return;
   }
+  installRowMenuOutsideClick();
   const empty = document.querySelector<HTMLElement>("#grid-empty");
   if (empty !== null) {
     empty.hidden = rows.length !== 0;
@@ -203,6 +209,133 @@ export function renderBottleGrid(
   }
 }
 
+type GridIcon = "settings" | "export" | "import" | "edit" | "credentials" | "start" | "stop" | "rdp" | "wait";
+
+/** Маленькие SVG-иконки рисуются локально, без внешнего icon-font. */
+function gridIcon(name: GridIcon): SVGSVGElement {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.8");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  svg.classList.add("row-menu-icon");
+  const paths: Record<GridIcon, string> = {
+    settings: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M4.9 4.9 7 7m10 10 2.1 2.1M19.1 4.9 17 7M7 17l-2.1 2.1"/><circle cx="12" cy="12" r="7"/>',
+    export: '<path d="M12 15V3m-5 5 5-5 5 5M5 15v5h14v-5"/>',
+    import: '<path d="M12 3v12m-5-5 5 5 5-5M5 15v5h14v-5"/>',
+    edit: '<path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z"/>',
+    credentials: '<circle cx="8" cy="15" r="4"/><path d="m11 12 9-9m-4 4 3 3m-6 0 3 3"/>',
+    start: '<path d="m8 5 11 7-11 7Z" fill="currentColor" stroke="none"/>',
+    stop: '<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/>',
+    rdp: '<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/>',
+    wait: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  };
+  svg.innerHTML = paths[name];
+  return svg;
+}
+
+function setGridButtonContent(
+  button: HTMLButtonElement,
+  icon: GridIcon,
+  label: string,
+): void {
+  const view = `${icon}:${label}`;
+  if (button.dataset.view === view) {
+    return;
+  }
+  button.dataset.view = view;
+  const text = document.createElement("span");
+  text.className = "grid-btn-label";
+  text.textContent = label;
+  button.replaceChildren(gridIcon(icon), text);
+}
+
+function rowMenuAction(
+  role: "export" | "import" | "edit" | "creds",
+  label: string,
+  icon: GridIcon,
+  title: string,
+  action: () => void,
+): HTMLButtonElement {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "row-menu-item";
+  button.dataset.role = role;
+  button.title = title;
+  const text = document.createElement("span");
+  text.textContent = label;
+  button.append(gridIcon(icon), text);
+  button.addEventListener("click", () => {
+    const details = button.closest<HTMLDetailsElement>("details.row-settings");
+    if (details !== null) {
+      details.open = false;
+    }
+    action();
+  });
+  return button;
+}
+
+function buildRowSettings(row: BottleRow, handlers: GridHandlers): HTMLDetailsElement {
+  const details = document.createElement("details");
+  details.className = "row-settings";
+  details.dataset.role = "settings";
+  const summary = document.createElement("summary");
+  summary.className = "grid-btn row-settings-toggle";
+  summary.dataset.role = "settings-toggle";
+  summary.title = "Настройки бутылки";
+  summary.setAttribute("aria-label", `Настройки бутылки ${row.name || row.id}`);
+  summary.append(gridIcon("settings"));
+  const menu = document.createElement("div");
+  menu.className = "row-settings-menu";
+  menu.setAttribute("aria-label", "Действия с бутылкой");
+  menu.append(
+    rowMenuAction("export", "Экспорт", "export", "Экспортировать бутылку в JSON без логинов, паролей и PIN", () => handlers.onExport(row.id)),
+    rowMenuAction("import", "Импорт", "import", "Импортировать VPN-конфиг или JSON-профиль в эту бутылку", () => handlers.onImport(row.id)),
+    rowMenuAction("edit", "Изменить", "edit", "Изменить настройки бутылки", () => handlers.onEdit(row.id)),
+    rowMenuAction("creds", "Логин и пароль", "credentials", "Настроить логины и пароли VPN и RDP", () => handlers.onCreds(row.id)),
+  );
+  details.append(summary, menu);
+  details.addEventListener("toggle", () => {
+    if (!details.open) {
+      return;
+    }
+    for (const other of document.querySelectorAll<HTMLDetailsElement>("details.row-settings[open]")) {
+      if (other !== details) {
+        other.open = false;
+      }
+    }
+  });
+  details.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && details.open) {
+      details.open = false;
+      summary.focus();
+    }
+  });
+  return details;
+}
+
+let rowMenuOutsideClickInstalled = false;
+function installRowMenuOutsideClick(): void {
+  if (rowMenuOutsideClickInstalled) {
+    return;
+  }
+  rowMenuOutsideClickInstalled = true;
+  document.addEventListener("click", (event) => {
+    const target = event.target;
+    if (!(target instanceof Node)) {
+      return;
+    }
+    for (const details of document.querySelectorAll<HTMLDetailsElement>("details.row-settings[open]")) {
+      if (!details.contains(target)) {
+        details.open = false;
+      }
+    }
+  });
+}
+
 function buildGridRow(row: BottleRow, handlers: GridHandlers): HTMLElement {
   const item = document.createElement("div");
   item.className = "grid-row";
@@ -210,11 +343,18 @@ function buildGridRow(row: BottleRow, handlers: GridHandlers): HTMLElement {
 
   const main = document.createElement("span");
   main.className = "grid-main";
+  const indicator = document.createElement("span");
+  indicator.className = "grid-bottle-dot";
+  indicator.dataset.role = "bottle-indicator";
+  indicator.setAttribute("aria-hidden", "true");
+  const mainText = document.createElement("span");
+  mainText.className = "grid-main-text";
   const name = document.createElement("span");
   name.className = "grid-name";
   const meta = document.createElement("span");
   meta.className = "grid-meta";
-  main.append(name, meta);
+  mainText.append(name, meta);
+  main.append(indicator, mainText);
 
   const pill = document.createElement("span");
   pill.className = "pill pill-down";
@@ -224,7 +364,7 @@ function buildGridRow(row: BottleRow, handlers: GridHandlers): HTMLElement {
   rdp.type = "button";
   rdp.className = "grid-btn";
   rdp.dataset.role = "rdp";
-  rdp.textContent = "RDP";
+  setGridButtonContent(rdp, "rdp", "RDP");
   rdp.addEventListener("click", () => {
     const port = Number(rdp.dataset.port);
     if (Number.isInteger(port) && port > 0) {
@@ -240,29 +380,9 @@ function buildGridRow(row: BottleRow, handlers: GridHandlers): HTMLElement {
     handlers.onAction(row.id, kind);
   });
 
-  const importButton = document.createElement("button");
-  importButton.type = "button";
-  importButton.className = "grid-btn";
-  importButton.dataset.role = "import";
-  importButton.textContent = "Импорт";
-  importButton.title = "Импортировать VPN-конфиг или JSON-профиль в эту бутылку";
-  importButton.addEventListener("click", () => handlers.onImport(row.id));
+  const settings = buildRowSettings(row, handlers);
 
-  const edit = document.createElement("button");
-  edit.type = "button";
-  edit.className = "grid-btn";
-  edit.dataset.role = "edit";
-  edit.textContent = "Изменить";
-  edit.addEventListener("click", () => handlers.onEdit(row.id));
-
-  const creds = document.createElement("button");
-  creds.type = "button";
-  creds.className = "grid-btn";
-  creds.dataset.role = "creds";
-  creds.textContent = "Логин и пароль";
-  creds.addEventListener("click", () => handlers.onCreds(row.id));
-
-  item.append(main, pill, rdp, action, importButton, edit, creds);
+  item.append(main, pill, rdp, action, settings);
   return item;
 }
 
@@ -280,6 +400,12 @@ function updateGridRow(
   const meta = item.querySelector<HTMLElement>(".grid-meta");
   if (meta !== null) {
     meta.textContent = rowMeta(row, daemonDown);
+  }
+  const indicator = item.querySelector<HTMLElement>("[data-role=bottle-indicator]");
+  if (indicator !== null) {
+    const indicatorState = daemonDown ? "muted" : row.state;
+    indicator.className = `grid-bottle-dot grid-bottle-dot-${indicatorState}`;
+    indicator.title = daemonDown ? "Демон остановлен" : stateLabel(row.state, row.reason);
   }
   const pill = item.querySelector<HTMLElement>("[data-role=state]");
   if (pill !== null) {
@@ -299,9 +425,14 @@ function updateGridRow(
     const available = !daemonDown && running && forward !== undefined;
     rdp.disabled = !available;
     rdp.classList.toggle("off", !available);
+    const launched = available && row.rdpLaunched === true;
+    rdp.classList.toggle("rdp-active", launched);
+    rdp.setAttribute("aria-pressed", String(launched));
     if (available) {
       rdp.dataset.port = String(forward.port);
-      rdp.title = `127.0.0.1:${forward.port} → ${forward.target}`;
+      rdp.title = launched
+        ? `RDP запущен · 127.0.0.1:${forward.port} → ${forward.target}`
+        : `127.0.0.1:${forward.port} → ${forward.target}`;
     } else {
       delete rdp.dataset.port;
       rdp.title =
@@ -318,27 +449,27 @@ function updateGridRow(
     action.dataset.action = running ? "stop" : "start";
     action.classList.remove("go", "halt", "off");
     if (daemonDown) {
-      action.textContent = "Старт";
+      setGridButtonContent(action, "start", "Старт");
       action.classList.add("off");
       action.title = "демон не запущен";
       action.disabled = true;
     } else if (pending !== null) {
-      action.textContent = "ждите…";
+      setGridButtonContent(action, "wait", "ждите…");
       action.classList.add("off");
       action.title = "";
       action.disabled = true;
     } else if (locked) {
-      action.textContent = running ? "Стоп" : "Старт";
+      setGridButtonContent(action, running ? "stop" : "start", running ? "Стоп" : "Старт");
       action.classList.add("off");
       action.title = "идёт переход состояния";
       action.disabled = true;
     } else if (running) {
-      action.textContent = "Стоп";
+      setGridButtonContent(action, "stop", "Стоп");
       action.classList.add("halt");
       action.title = "";
       action.disabled = false;
     } else {
-      action.textContent = "Старт";
+      setGridButtonContent(action, "start", "Старт");
       action.classList.add("go");
       action.title = "";
       action.disabled = false;

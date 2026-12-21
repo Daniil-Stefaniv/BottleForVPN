@@ -161,7 +161,9 @@ fn system_txt(
 /// Строка профиля в сводке: метаданные без содержимого конфига.
 fn profile_line(profile: &BottleProfile) -> String {
     let vpn = match &profile.vpn {
-        VpnConfig::Env { protocol, config } => {
+        VpnConfig::Env {
+            protocol, config, ..
+        } => {
             format!("kind=env protocol={protocol:?} config={config}")
         }
         VpnConfig::Host {
@@ -210,6 +212,7 @@ mod tests {
             vpn: VpnConfig::Env {
                 protocol: TunnelProtocol::WireGuard,
                 config: config.to_string_lossy().into_owned(),
+                otp: false,
             },
             expose: ExposeConfig {
                 socks5: 1080,

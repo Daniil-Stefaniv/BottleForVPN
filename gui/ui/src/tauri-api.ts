@@ -5,9 +5,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { GuiApi } from "./backend";
 import type {
+  ApplianceUpgradeWire,
   BottleEditorDataWire,
   BottleImportOutcomeWire,
   BottleListRowWire,
+  CheckItem,
   DaemonStatsWire,
   EventWire,
   ProfileImportOutcomeWire,
@@ -21,9 +23,15 @@ export function makeTauriGuiApi(): GuiApi {
     daemonConnect: () => invoke<void>("daemon_connect"),
     startBottle: (id) => invoke<void>("start_bottle", { id }),
     stopBottle: (id) => invoke<void>("stop_bottle", { id }),
+    submitOtp: (id, requestId, code) =>
+      invoke<void>("submit_otp", { id, requestId, code }),
+    cancelOtp: (id, requestId) => invoke<void>("cancel_otp", { id, requestId }),
     launchRdp: (id, port) => invoke<void>("launch_rdp", { id, port }),
     stopDaemon: () => invoke<void>("stop_daemon"),
     daemonStats: () => invoke<DaemonStatsWire>("daemon_stats"),
+    doctor: () => invoke<CheckItem[]>("doctor"),
+    upgradeAppliance: (force) =>
+      invoke<ApplianceUpgradeWire>("upgrade_appliance", { force }),
     updateCredentials: (id, username, password) =>
       invoke<void>("update_credentials", { id, username, password }),
     updateBottleCredentials: (id, args) =>
@@ -44,8 +52,10 @@ export function makeTauriGuiApi(): GuiApi {
     saveBottle: (args: SaveBottleArgsWire) =>
       invoke<void>("save_bottle", { args }),
     exportProfiles: (path) => invoke<number>("export_profiles", { path }),
+    exportBottle: (id, path) => invoke<void>("export_bottle", { id, path }),
     importProfiles: (path, overwrite) =>
       invoke<ProfileImportOutcomeWire>("import_profiles", { path, overwrite }),
+    importNewBottle: (path) => invoke<string>("import_new_bottle", { path }),
     importBottle: (id, path, overwrite) =>
       invoke<BottleImportOutcomeWire>("import_bottle", { id, path, overwrite }),
     deleteBottle: (id) => invoke<void>("delete_bottle", { id }),

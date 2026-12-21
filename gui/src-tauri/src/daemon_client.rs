@@ -159,13 +159,23 @@ impl DaemonClient {
     /// Транспортная ошибка рвёт соединение: следующий запрос получит
     /// «нет соединения», пока GUI не переподключится.
     pub async fn request(&self, req: GuiRequest) -> Result<GuiReply, String> {
+        self.request_with_timeout(req, REPLY_TIMEOUT).await
+    }
+
+    /// Запрос с отдельным пределом ожидания. Длительный запуск использует
+    /// его, чтобы интерактивный ввод OTP не обрывал control-соединение.
+    pub async fn request_with_timeout(
+        &self,
+        req: GuiRequest,
+        timeout: Duration,
+    ) -> Result<GuiReply, String> {
         let mut guard = self.inner.control.lock().await;
         let conn = guard
             .as_mut()
             .ok_or_else(|| "нет соединения с демоном — запустите демона".to_string())?;
         let result = async {
             send_frame(&mut conn.writer, &req).await?;
-            read_reply(&mut conn.reader).await
+            read_reply_with_timeout(&mut conn.reader, timeout).await
         }
         .await;
         if result.is_err() {
@@ -361,13 +371,20 @@ where
 async fn read_reply(
     reader: &mut FramedRead<ReadHalf<Box<dyn Pipe>>, LengthJsonCodec<Value>>,
 ) -> Result<GuiReply, String> {
-    match tokio::time::timeout(REPLY_TIMEOUT, reader.next()).await {
+    read_reply_with_timeout(reader, REPLY_TIMEOUT).await
+}
+
+async fn read_reply_with_timeout(
+    reader: &mut FramedRead<ReadHalf<Box<dyn Pipe>>, LengthJsonCodec<Value>>,
+    timeout: Duration,
+) -> Result<GuiReply, String> {
+    match tokio::time::timeout(timeout, reader.next()).await {
         Ok(Some(Ok(value))) => {
             serde_json::from_value(value).map_err(|error| format!("битый ответ демона: {error}"))
         }
         Ok(Some(Err(error))) => Err(format!("ошибка обмена с демоном: {error}")),
         Ok(None) => Err("демон закрыл соединение без ответа".to_string()),
-        Err(_) => Err(format!("демон не ответил за {} с", REPLY_TIMEOUT.as_secs())),
+        Err(_) => Err(format!("демон не ответил за {} с", timeout.as_secs())),
     }
 }
 
@@ -548,6 +565,7 @@ mod tests {
                     vpn: bottle_core::profile::VpnConfig::Env {
                         protocol: bottle_core::profile::TunnelProtocol::WireGuard,
                         config: "wg.conf".to_string(),
+                        otp: false,
                     },
                     expose: bottle_core::profile::ExposeConfig {
                         socks5: 0,

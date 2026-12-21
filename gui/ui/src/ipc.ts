@@ -46,6 +46,8 @@ export type DaemonEventWire =
         forwards: ForwardPort[];
       };
     }
+  | { OtpRequested: { id: string; request_id: number; prompt: string } }
+  | { OtpResolved: { id: string; request_id: number } }
   | { Log: EventWire };
 
 export interface BottleSummary {
@@ -116,6 +118,8 @@ export interface SaveBottleArgsWire {
   kind: "env" | "host";
   is_edit: boolean;
   protocol?: TunnelProtocol;
+  /** Разрешить интерактивный второй фактор адаптера OpenVPN/Pritunl. */
+  otp?: boolean;
   config_path?: string;
   /** Текст, созданный формой; config_path имеет приоритет. */
   config_text?: string;
@@ -175,8 +179,13 @@ export interface CheckItem {
   detail: string;
 }
 
+export interface ApplianceUpgradeWire {
+  previous: string | null;
+  current: string;
+}
+
 export type VpnConfigWire =
-  | { protocol: TunnelProtocol; config: string }
+  | { protocol: TunnelProtocol; config: string; otp?: boolean }
   | {
       client: string;
       args?: string;

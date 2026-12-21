@@ -85,6 +85,7 @@ mod tests {
                 vpn: VpnConfig::Env {
                     protocol: TunnelProtocol::WireGuard,
                     config: format!("{id}.conf"),
+                    otp: false,
                 },
                 expose: ExposeConfig {
                     socks5: 1080,

@@ -1,15 +1,14 @@
-//! Tray-меню GUI: «Показать окно», до 8 бутылок со старт/стопом
-//! (+ «…» если больше), «Завершить» — полный выход (0.3): GUI эмитит
-//! `quit-requested`, фронтенд спрашивает подтверждение и вызывает
-//! `confirm_quit` (Shutdown демону → exit). Список обновляется из TS
-//! командой `update_tray`, действия меню возвращаются ивентом
-//! `tray-action`.
+//! Tray-меню GUI: левый клик показывает окно, правый открывает меню.
+//! Меню содержит бутылки (старт/стоп/RDP), диагностику, обновление,
+//! управление демоном, журналы и полный выход. Список обновляется из TS
+//! командой `update_tray`, действия возвращаются ивентом `tray-action`.
 
 use serde::{Deserialize, Serialize};
-use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
+use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
-/// Максимум бутылок в tray-меню; хвост схлопывается в «…».
+/// Максимум бутылок в tray-меню; хвост схлопывается в «Показать все».
 const MAX_TRAY_BOTTLES: usize = 8;
 
 /// Запись о бутылке для tray-меню (приходит из TS после каждого refresh).
@@ -21,17 +20,22 @@ pub struct TrayEntry {
     pub label: String,
     /// Работает ли бутылка (маркер ● в меню).
     pub running: bool,
+    /// Актуальный loopback-порт RDP, если бутылка и проброс доступны.
+    pub rdp_port: Option<u16>,
 }
 
 /// Действие tray-меню, уходящее фронтенду ивентом `tray-action`.
-/// Show/More/Exit обрабатываются в Rust (окно/выход) и сюда не входят.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TrayAction {
-    /// Старт бутылки по id.
     Start { id: String },
-    /// Стоп бутылки по id.
     Stop { id: String },
+    Rdp { id: String, port: u16 },
+    Refresh,
+    Doctor,
+    DaemonStart,
+    DaemonStop,
+    OpenLogs,
 }
 
 /// Режет список бутылок до лимита меню; `more` — был ли скрытый хвост.
@@ -44,7 +48,7 @@ pub fn truncate_tray_entries(entries: Vec<TrayEntry>) -> (Vec<TrayEntry>, bool) 
     }
 }
 
-/// Создаёт tray-иконку с базовым меню (вызывается один раз в setup).
+/// Создаёт tray-иконку: ЛКМ — окно, ПКМ — контекстное меню.
 pub fn create_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let menu = build_menu(app, &[], false)?;
     tauri::tray::TrayIconBuilder::with_id("main")
@@ -53,9 +57,19 @@ pub fn create_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
                 .expect("иконка приложения")
                 .clone(),
         )
-        .tooltip("Погребок")
+        .tooltip("Погребок · ЛКМ — открыть, ПКМ — меню")
         .menu(&menu)
-        .show_menu_on_left_click(true)
+        .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        })
         .on_menu_event(|app, event| {
             emit_menu_action(app, event.id().as_ref());
         })
@@ -76,14 +90,15 @@ pub fn update_tray_menu<R: Runtime>(
     Ok(())
 }
 
-/// Собирает меню: «Показать окно» · бутылки (старт/стоп) · «…» · «Выход».
+/// Собирает системное контекстное меню правой кнопки мыши.
 fn build_menu<R: Runtime>(
     app: &AppHandle<R>,
     entries: &[TrayEntry],
     more: bool,
 ) -> tauri::Result<tauri::menu::Menu<R>> {
-    let show = MenuItemBuilder::with_id("show", "Показать окно").build(app)?;
-    let mut builder = MenuBuilder::new(app).item(&show);
+    let show = MenuItemBuilder::with_id("show", "Открыть Погребок").build(app)?;
+    let doctor = MenuItemBuilder::with_id("doctor", "Диагностика").build(app)?;
+    let mut builder = MenuBuilder::new(app).item(&show).item(&doctor);
     if !entries.is_empty() || more {
         builder = builder.separator();
     }
@@ -93,34 +108,65 @@ fn build_menu<R: Runtime>(
         } else {
             format!("○ {}", entry.label)
         };
-        let submenu = SubmenuBuilder::new(app, &title)
+        let mut submenu = SubmenuBuilder::new(app, &title)
             .text(format!("start:{}", entry.id), "Старт")
-            .text(format!("stop:{}", entry.id), "Стоп")
-            .build()?;
-        builder = builder.item(&submenu);
+            .text(format!("stop:{}", entry.id), "Стоп");
+        if let Some(port) = entry.rdp_port {
+            submenu = submenu.text(
+                format!("rdp:{}:{}", entry.id, port),
+                format!("Подключить RDP · 127.0.0.1:{port}"),
+            );
+        }
+        builder = builder.item(&submenu.build()?);
     }
     if more {
-        builder = builder.item(&MenuItemBuilder::with_id("more", "…").build(app)?);
+        builder =
+            builder.item(&MenuItemBuilder::with_id("more", "Показать все бутылки").build(app)?);
     }
+
+    let daemon = SubmenuBuilder::new(app, "Демон")
+        .text("daemon_start", "Запустить демона")
+        .text("daemon_stop", "Остановить демона")
+        .build()?;
     builder = builder
         .separator()
+        .item(&MenuItemBuilder::with_id("refresh", "Обновить список").build(app)?)
+        .item(&daemon)
+        .item(&MenuItemBuilder::with_id("open_logs", "Открыть папку логов").build(app)?)
+        .separator()
         .item(&MenuItemBuilder::with_id("exit", "Завершить").build(app)?);
-    // Заглушка раздела «Правка» macOS не нужна: PredefinedMenuItem не
-    // используем кроме как для корректных сепараторов.
-    let _ = PredefinedMenuItem::separator(app);
     builder.build()
 }
 
-/// Превращает id пункта меню в действие: show — окно показывается здесь
-/// же (без прав у TS); exit — ивент `quit-requested` фронтенду (0.3:
-/// подтверждение и Shutdown демона — там); прочее — ивент `tray-action`.
+fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+/// Превращает id пункта меню в действие. Окно показывается для диагностики
+/// и подтверждения остановки демона, даже если приложение было скрыто в tray.
 fn emit_menu_action<R: Runtime>(app: &AppHandle<R>, id: &str) {
     match id {
-        "show" => {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
+        "show" | "more" => show_main_window(app),
+        "doctor" => {
+            show_main_window(app);
+            let _ = app.emit("tray-action", TrayAction::Doctor);
+        }
+        "daemon_stop" => {
+            show_main_window(app);
+            let _ = app.emit("tray-action", TrayAction::DaemonStop);
+        }
+        "refresh" => {
+            let _ = app.emit("tray-action", TrayAction::Refresh);
+        }
+        "daemon_start" => {
+            let _ = app.emit("tray-action", TrayAction::DaemonStart);
+        }
+        "open_logs" => {
+            let _ = app.emit("tray-action", TrayAction::OpenLogs);
         }
         "exit" => {
             if let Err(error) = app.emit("quit-requested", ()) {
@@ -135,6 +181,21 @@ fn emit_menu_action<R: Runtime>(app: &AppHandle<R>, id: &str) {
                 Some(("stop", bottle)) => TrayAction::Stop {
                     id: bottle.to_string(),
                 },
+                Some(("rdp", bottle_and_port)) => {
+                    let Some((bottle, port)) = bottle_and_port.rsplit_once(':') else {
+                        return;
+                    };
+                    let Ok(port) = port.parse::<u16>() else {
+                        return;
+                    };
+                    if port == 0 {
+                        return;
+                    }
+                    TrayAction::Rdp {
+                        id: bottle.to_string(),
+                        port,
+                    }
+                }
                 _ => return,
             };
             if let Err(error) = app.emit("tray-action", &action) {
@@ -153,6 +214,7 @@ mod tests {
             id: id.to_string(),
             label: format!("Бутылка {id}"),
             running,
+            rdp_port: running.then_some(13389),
         }
     }
 

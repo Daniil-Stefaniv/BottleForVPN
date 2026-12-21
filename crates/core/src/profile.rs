@@ -38,6 +38,15 @@ impl TunnelProtocol {
     pub fn supports_credentials(self) -> bool {
         self != Self::WireGuard
     }
+
+    /// Есть ли адаптер фактических интерактивных запросов второго фактора.
+    pub fn supports_otp(self) -> bool {
+        self == Self::OpenVpn
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Конфигурация VPN: файл-копия конфига в хранилище (env) или фирменный
@@ -51,6 +60,10 @@ pub enum VpnConfig {
         protocol: TunnelProtocol,
         /// Относительное имя файла внутри хранилища бутылки.
         config: String,
+        /// Разрешить интерактивный запрос дополнительного фактора
+        /// поддерживаемым Linux-клиентом.
+        #[serde(default, skip_serializing_if = "is_false")]
+        otp: bool,
     },
     /// `kind = "host"`: запуск фирменного VPN-клиента.
     Host {
@@ -124,6 +137,9 @@ pub enum ProfileError {
     /// Форма `[vpn]` не соответствует `kind` (env ↔ protocol/config, host ↔ client/endpoints).
     #[error("vpn section shape does not match kind")]
     VpnKindMismatch,
+    /// Интерактивный второй фактор реализован только адаптером OpenVPN.
+    #[error("interactive OTP is supported only for OpenVPN/Pritunl")]
+    UnsupportedOtp,
     /// Ошибка сериализации профиля.
     #[error(transparent)]
     Render(#[from] toml::ser::Error),
@@ -329,9 +345,18 @@ pub fn validate_profile(p: &BottleProfile) -> Result<(), ProfileError> {
 /// обязательных полей.
 fn validate_vpn(kind: BottleKind, vpn: &VpnConfig) -> Result<(), ProfileError> {
     match (kind, vpn) {
-        (BottleKind::Env, VpnConfig::Env { config, .. }) => {
+        (
+            BottleKind::Env,
+            VpnConfig::Env {
+                protocol,
+                config,
+                otp,
+            },
+        ) => {
             if config.is_empty() {
                 Err(ProfileError::MissingField)
+            } else if *otp && !protocol.supports_otp() {
+                Err(ProfileError::UnsupportedOtp)
             } else {
                 Ok(())
             }
@@ -517,6 +542,7 @@ config = "c.conf"
             VpnConfig::Env {
                 protocol: TunnelProtocol::WireGuard,
                 config: "wg-office-a.conf".to_string(),
+                otp: false,
             }
         );
         assert_eq!(p.expose.socks5, 0);
@@ -529,6 +555,41 @@ config = "c.conf"
         );
         assert_eq!(p.expose.dns, Some("10.20.30.1".parse().unwrap()));
         assert_eq!(p.expose.launch.as_deref(), Some("mstsc"));
+    }
+
+    #[test]
+    fn otp_flag_round_trips_and_defaults_to_false() {
+        let mut profile = parse_profile(SPEC_ENV_TOML).unwrap();
+        assert!(matches!(profile.vpn, VpnConfig::Env { otp: false, .. }));
+        profile.vpn = VpnConfig::Env {
+            protocol: TunnelProtocol::OpenVpn,
+            config: "office.ovpn".to_string(),
+            otp: true,
+        };
+        let rendered = render_profile(&profile).unwrap();
+        assert!(rendered.contains("otp = true"));
+        assert_eq!(parse_profile(&rendered).unwrap(), profile);
+        assert!(TunnelProtocol::OpenVpn.supports_otp());
+        assert!(!TunnelProtocol::OpenConnect.supports_otp());
+    }
+
+    #[test]
+    fn otp_flag_is_rejected_for_unsupported_protocols() {
+        let mut profile = parse_profile(SPEC_ENV_TOML).unwrap();
+        profile.vpn = VpnConfig::Env {
+            protocol: TunnelProtocol::WireGuard,
+            config: "wg-office-a.conf".to_string(),
+            otp: true,
+        };
+
+        assert!(matches!(
+            validate_profile(&profile),
+            Err(ProfileError::UnsupportedOtp)
+        ));
+        assert!(matches!(
+            parse_profile(&render_profile(&profile).unwrap()),
+            Err(ProfileError::UnsupportedOtp)
+        ));
     }
 
     #[test]
@@ -783,6 +844,7 @@ config = "c.conf"
             vpn: VpnConfig::Env {
                 protocol: TunnelProtocol::WireGuard,
                 config: "wg-office-a.conf".to_string(),
+                otp: false,
             },
             expose: ExposeConfig {
                 socks5: 0,
@@ -844,6 +906,7 @@ config = "c.conf"
         p.vpn = VpnConfig::Env {
             protocol: TunnelProtocol::WireGuard,
             config: String::new(),
+            otp: false,
         };
         assert!(matches!(
             validate_profile(&p),

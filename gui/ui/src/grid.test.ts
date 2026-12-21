@@ -1,6 +1,5 @@
-// Тесты сетки бутылок (0.3, макет v5): рендер без демона (мета
-// «демон выкл.», Старт погашен), «Логин и пароль» погашена у WireGuard
-// и host, спиннер действия, точечное обновление узлов между рендерами.
+// Тесты сетки бутылок: рендер без демона, меню действий строки,
+// оранжевые состояния RDP, спиннер действия и точечное обновление узлов.
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderBottleGrid, type BottleRow, type GridHandlers } from "./list";
@@ -28,6 +27,7 @@ function handlers(over: Partial<GridHandlers> = {}): GridHandlers {
   return {
     onAction: vi.fn(),
     onRdp: vi.fn(),
+    onExport: vi.fn(),
     onImport: vi.fn(),
     onEdit: vi.fn(),
     onCreds: vi.fn(),
@@ -72,23 +72,18 @@ describe("renderBottleGrid", () => {
     expect(onCreds).toHaveBeenCalledWith("office-a");
   });
 
-  it("«Логин и пароль» доступна у host и OpenVPN", () => {
+  it("«Логин и пароль» доступна у OpenVPN", () => {
     mount();
     const onCreds = vi.fn();
     renderBottleGrid(
-      [
-        row({ id: "h", kind: "host", protocol: null }),
-        row({ id: "o", protocol: "openvpn" }),
-      ],
+      [row({ id: "o", protocol: "openvpn" })],
       false,
       new Map(),
       handlers({ onCreds }),
     );
-    const rows = Array.from(document.querySelectorAll<HTMLElement>(".grid-row"));
-    for (const item of rows) {
-      expect(cell(item, "creds").disabled).toBe(false);
-    }
-    cell(rows[1]!, "creds").click();
+    const creds = cell(document.querySelector(".grid-row")!, "creds");
+    expect(creds.disabled).toBe(false);
+    creds.click();
     expect(onCreds).toHaveBeenCalledWith("o");
   });
 
@@ -111,6 +106,29 @@ describe("renderBottleGrid", () => {
     expect(downAction.classList.contains("go")).toBe(true);
   });
 
+  it("Старт/RDP имеют SVG-иконки, а кружок зеленеет только при up", () => {
+    const grid = mount();
+    renderBottleGrid([row({ state: "stopped" })], false, new Map(), handlers());
+    const item = grid.querySelector<HTMLElement>(".grid-row")!;
+    const action = cell(item, "action");
+    const rdp = cell(item, "rdp");
+    const indicator = item.querySelector<HTMLElement>("[data-role=bottle-indicator]")!;
+    expect(action.querySelector("svg path")?.getAttribute("d")).toContain("m8 5");
+    expect(rdp.querySelector("svg rect")).not.toBeNull();
+    expect(indicator.classList.contains("grid-bottle-dot-up")).toBe(false);
+
+    renderBottleGrid(
+      [row({ state: "up", forwards: [{ port: 13389, target: "10.0.0.2:3389" }] })],
+      false,
+      new Map(),
+      handlers(),
+    );
+    expect(indicator.classList.contains("grid-bottle-dot-up")).toBe(true);
+    expect(indicator.title).toBe("работает");
+    expect(action.querySelector("svg rect")).not.toBeNull();
+    expect(action.textContent).toBe("Стоп");
+  });
+
   it("клик по Старт/Стоп вызывает onAction с правильным действием", () => {
     mount();
     const onAction = vi.fn();
@@ -119,7 +137,30 @@ describe("renderBottleGrid", () => {
     expect(onAction).toHaveBeenCalledWith("office-a", "stop");
   });
 
-  it("построчный импорт вызывает onImport только для своей бутылки", () => {
+  it("построчный экспорт находится в меню ⚙ и имеет SVG-стрелку вверх", () => {
+    mount();
+    const onExport = vi.fn();
+    renderBottleGrid(
+      [row({ id: "a" }), row({ id: "b" })],
+      false,
+      new Map(),
+      handlers({ onExport }),
+    );
+    const second = document.querySelector<HTMLElement>("[data-bottle-id=b]")!;
+    const settings = second.querySelector<HTMLDetailsElement>("[data-role=settings]")!;
+    const button = cell(second, "export");
+    expect(settings.contains(button)).toBe(true);
+    expect(button.textContent).toBe("Экспорт");
+    expect(button.title).toContain("без логинов, паролей и PIN");
+    expect(button.querySelector("svg path")?.getAttribute("d")).toContain("M12 15V3");
+    settings.open = true;
+    button.click();
+    expect(settings.open).toBe(false);
+    expect(onExport).toHaveBeenCalledTimes(1);
+    expect(onExport).toHaveBeenCalledWith("b");
+  });
+
+  it("построчный импорт находится в меню ⚙ и имеет SVG-стрелку вниз", () => {
     mount();
     const onImport = vi.fn();
     renderBottleGrid(
@@ -129,10 +170,15 @@ describe("renderBottleGrid", () => {
       handlers({ onImport }),
     );
     const second = document.querySelector<HTMLElement>("[data-bottle-id=b]")!;
+    const settings = second.querySelector<HTMLDetailsElement>("[data-role=settings]")!;
     const button = cell(second, "import");
+    expect(settings.contains(button)).toBe(true);
     expect(button.textContent).toBe("Импорт");
     expect(button.title).toContain("VPN-конфиг или JSON-профиль");
+    expect(button.querySelector("svg path")?.getAttribute("d")).toContain("M12 3v12");
+    settings.open = true;
     button.click();
+    expect(settings.open).toBe(false);
     expect(onImport).toHaveBeenCalledTimes(1);
     expect(onImport).toHaveBeenCalledWith("b");
   });

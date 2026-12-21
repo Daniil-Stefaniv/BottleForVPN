@@ -1,4 +1,4 @@
-// Тесты doctor-панели: чек-лист ✓/⚠/✗ из --json doctor со сводкой,
+// Тесты doctor-панели: чек-лист ✓/⚠/✗ со сводкой,
 // «Собрать логи» → logs export → путь показан.
 
 import { beforeEach, describe, expect, it } from "vitest";

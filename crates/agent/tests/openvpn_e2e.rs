@@ -211,6 +211,7 @@ async fn openvpn_static_key_tunnel_and_socks5_over_it() {
         instance: INSTANCE,
         username: None,
         password: None,
+        otp: false,
     };
     let reply = bottles.up(args).await;
     assert_eq!(

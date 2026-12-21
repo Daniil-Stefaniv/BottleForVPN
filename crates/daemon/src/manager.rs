@@ -46,7 +46,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use bottle_core::ipc::{BottleState, CliReply, RuntimeState, VpnCredentials};
 use bottle_core::profile::{BottleKind, BottleProfile, TunnelProtocol, VpnConfig};
-use bottle_core::protocol::{err, AgentReply, AgentRequest, ForwardPort, UpArgs};
+use bottle_core::protocol::{err, AgentReply, AgentRequest, ForwardPort, OtpCode, UpArgs};
 use relay_lib::forward::{serve_forward, TargetAddr};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, Mutex};
@@ -78,6 +78,21 @@ const GENERATION_SEED_FILE: &str = "generation-seed";
 /// Число бит счётчика стартов в младшей части instance-поколения
 /// (рулинг T11: `instance = (seed << 20) | counter`, counter < 2^20).
 const INSTANCE_COUNTER_BITS: u32 = 20;
+/// Пользовательский ввод не должен держать незавершённый Up бесконечно.
+const OTP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Повторные challenge у работающего OpenVPN проверяются чаще периода TOTP.
+const OTP_POLL_PERIOD: Duration = Duration::from_secs(1);
+
+/// Коррелированный ответ GUI на один фактический challenge.
+type PendingOtpSender = tokio::sync::oneshot::Sender<Option<OtpCode>>;
+
+/// Challenge остаётся зарегистрированным и после ответа GUI, пока ответ
+/// не передан агенту: poll не должен создать второй обработчик того же id.
+struct PendingOtp {
+    prompt: String,
+    /// `None` — GUI уже ответил либо ожидание прервано, ответ передаётся.
+    response: Option<PendingOtpSender>,
+}
 
 /// Точка подключения к агенту аплаенса; инъекция для тестов.
 ///
@@ -408,6 +423,8 @@ pub struct BottleManager {
     /// Канал смертей relay-задач env-бутылок (дренируется health-циклом).
     relay_tx: mpsc::UnboundedSender<RelayDeath>,
     relay_rx: Mutex<mpsc::UnboundedReceiver<RelayDeath>>,
+    /// Ожидающие ответы GUI; ключ предотвращает смешивание повторных кодов.
+    pending_otp: Mutex<HashMap<(String, u64), PendingOtp>>,
     /// Фаннел событийного журнала (спека §6): bottle.up/bottle.failed
     /// уходят в файл и подписчикам. `None` — тесты без шины.
     events: Option<(
@@ -436,6 +453,145 @@ impl BottleManager {
         if let Some(state) = self.status().await.into_iter().find(|s| s.id == id) {
             self.emit_runtime(state);
         }
+    }
+
+    /// Передаёт код только ожидающему challenge с тем же id и request_id.
+    pub async fn submit_otp(&self, id: &str, request_id: u64, code: OtpCode) -> Result<(), String> {
+        validate_otp(code.expose())?;
+        let sender = self
+            .pending_otp
+            .lock()
+            .await
+            .get_mut(&(id.to_string(), request_id))
+            .and_then(|pending| pending.response.take())
+            .ok_or_else(|| "запрос одноразового кода уже закрыт или заменён новым".to_string())?;
+        sender
+            .send(Some(code))
+            .map_err(|_| "ожидание одноразового кода уже завершено".to_string())
+    }
+
+    pub async fn cancel_otp(&self, id: &str, request_id: u64) -> Result<(), String> {
+        let sender = self
+            .pending_otp
+            .lock()
+            .await
+            .get_mut(&(id.to_string(), request_id))
+            .and_then(|pending| pending.response.take())
+            .ok_or_else(|| "запрос одноразового кода уже закрыт или заменён новым".to_string())?;
+        sender
+            .send(None)
+            .map_err(|_| "ожидание одноразового кода уже завершено".to_string())
+    }
+
+    /// Регистрирует вопрос до запуска фонового ожидания. Сама запись живёт
+    /// до подтверждения передачи ответа агенту, а не только до ответа GUI.
+    async fn register_otp(
+        &self,
+        id: &str,
+        request_id: u64,
+        prompt: String,
+    ) -> Result<tokio::sync::oneshot::Receiver<Option<OtpCode>>, String> {
+        let key = (id.to_string(), request_id);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut pending = self.pending_otp.lock().await;
+            if pending.contains_key(&key) {
+                return Err("такой запрос одноразового кода уже показан".to_string());
+            }
+            pending.insert(
+                key,
+                PendingOtp {
+                    prompt: prompt.clone(),
+                    response: Some(tx),
+                },
+            );
+        }
+        if let Some((events, _)) = &self.events {
+            let _ = events.send(bottle_core::ipc::DaemonEvent::OtpRequested {
+                id: id.to_string(),
+                request_id,
+                prompt,
+            });
+        }
+        Ok(rx)
+    }
+
+    /// Ждёт ответ GUI; регистрация challenge сохраняется до `finish_otp`.
+    async fn wait_otp(
+        &self,
+        id: &str,
+        request_id: u64,
+        rx: tokio::sync::oneshot::Receiver<Option<OtpCode>>,
+    ) -> Result<OtpCode, String> {
+        let response = tokio::time::timeout(OTP_RESPONSE_TIMEOUT, rx).await;
+        // После таймаута или разрыва канала поздний GUI-ответ не принимаем.
+        if let Some(pending) = self
+            .pending_otp
+            .lock()
+            .await
+            .get_mut(&(id.to_string(), request_id))
+        {
+            let _ = pending.response.take();
+        }
+        match response {
+            Ok(Ok(Some(code))) => Ok(code),
+            Ok(Ok(None)) => Err("ввод одноразового кода отменён".to_string()),
+            Ok(Err(_)) => Err("ожидание одноразового кода прервано".to_string()),
+            Err(_) => Err("время ожидания одноразового кода истекло".to_string()),
+        }
+    }
+
+    /// Публикует фактический вопрос клиента и ждёт ответ без хранения кода.
+    async fn await_otp(
+        &self,
+        id: &str,
+        request_id: u64,
+        prompt: String,
+    ) -> Result<OtpCode, String> {
+        let rx = self.register_otp(id, request_id, prompt).await?;
+        self.wait_otp(id, request_id, rx).await
+    }
+
+    /// Завершает in-flight состояние только после попытки передать ответ агенту.
+    async fn finish_otp(&self, id: &str, request_id: u64) {
+        let finished = self
+            .pending_otp
+            .lock()
+            .await
+            .remove(&(id.to_string(), request_id))
+            .is_some();
+        if !finished {
+            return;
+        }
+        if let Some((events, _)) = &self.events {
+            let _ = events.send(bottle_core::ipc::DaemonEvent::OtpResolved {
+                id: id.to_string(),
+                request_id,
+            });
+        }
+    }
+
+    /// Активные вопросы для новой GUI-подписки. Уже отвеченные, но ещё
+    /// передающиеся агенту challenge не показываем повторно.
+    pub(crate) async fn otp_snapshot(&self) -> Vec<bottle_core::ipc::DaemonEvent> {
+        let pending = self.pending_otp.lock().await;
+        let mut requests: Vec<_> = pending
+            .iter()
+            .filter(|(_, pending)| pending.response.is_some())
+            .map(|((id, request_id), pending)| (id.clone(), *request_id, pending.prompt.clone()))
+            .collect();
+        drop(pending);
+        requests.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+        requests
+            .into_iter()
+            .map(
+                |(id, request_id, prompt)| bottle_core::ipc::DaemonEvent::OtpRequested {
+                    id,
+                    request_id,
+                    prompt,
+                },
+            )
+            .collect()
     }
 
     /// Подключает фаннел событийного журнала (шина демона + файл).
@@ -496,6 +652,7 @@ impl BottleManager {
             relay_serve: real_relay_serve(),
             relay_tx,
             relay_rx: Mutex::new(relay_rx),
+            pending_otp: Mutex::new(HashMap::new()),
             events: None,
         }
     }
@@ -567,6 +724,97 @@ impl BottleManager {
                 }
             }
         });
+    }
+
+    /// Короткие PollOtp не удерживают control-соединение агента. После
+    /// обнаружения повторного challenge отдельная задача ждёт GUI.
+    pub fn spawn_otp_loop(self: &Arc<Self>, shutdown: tokio_util::sync::CancellationToken) {
+        let manager = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(OTP_POLL_PERIOD);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    () = shutdown.cancelled() => break,
+                    _ = ticker.tick() => manager.poll_running_otp().await,
+                }
+            }
+        });
+    }
+
+    async fn poll_running_otp(self: &Arc<Self>) {
+        let active: Vec<String> = {
+            let runtime = self.runtime.lock().await;
+            runtime
+                .iter()
+                .filter(|(_, entry)| matches!(entry.state, BottleState::Up))
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        let candidates: Vec<(String, TunnelProtocol)> = {
+            let registry = self.registry.read().expect("реестр профилей");
+            active
+                .into_iter()
+                .filter_map(|id| {
+                    registry.get(&id).and_then(|full| match full.profile.vpn {
+                        VpnConfig::Env {
+                            protocol,
+                            otp: true,
+                            ..
+                        } => Some((id, protocol)),
+                        _ => None,
+                    })
+                })
+                .collect()
+        };
+        for (id, protocol) in candidates {
+            let Ok(mut handle) = self.connect.connect_for(protocol).await else {
+                continue;
+            };
+            let Ok(AgentReply::OtpRequested {
+                request_id, prompt, ..
+            }) = handle.send(AgentRequest::PollOtp { id: id.clone() }).await
+            else {
+                continue;
+            };
+            // Регистрация выполняется до spawn: следующий poll уже видит
+            // challenge, даже если новая задача ещё не была запланирована.
+            let Ok(rx) = self.register_otp(&id, request_id, prompt).await else {
+                continue;
+            };
+            let manager = Arc::clone(self);
+            tokio::spawn(async move {
+                match manager.wait_otp(&id, request_id, rx).await {
+                    Ok(code) => {
+                        let sent = match manager.connect.connect_for(protocol).await {
+                            Ok(mut handle) => {
+                                handle
+                                    .send(AgentRequest::SubmitOtp {
+                                        id: id.clone(),
+                                        request_id,
+                                        code,
+                                    })
+                                    .await
+                            }
+                            Err(error) => Err(error),
+                        };
+                        if let Err(error) = sent {
+                            tracing::warn!(%error, "не удалось передать ответ на повторный challenge");
+                        }
+                        manager.finish_otp(&id, request_id).await;
+                    }
+                    Err(_) => {
+                        // У активного OpenVPN отмена challenge завершает его
+                        // management-адаптер. Полный Stop синхронно разбирает
+                        // туннель, runtime и локальные слушатели.
+                        if let Err(error) = manager.stop(&id).await {
+                            tracing::warn!(%error, "не удалось остановить бутылку после отмены OTP");
+                        }
+                        manager.finish_otp(&id, request_id).await;
+                    }
+                }
+            });
+        }
     }
 
     /// Проверяет только те appliance, где есть активные бутылки. Смешанный
@@ -1031,6 +1279,17 @@ impl BottleManager {
     /// Ошибки агента не мешают локальному teardown (агент мог упасть);
     /// не запущенная бутылка — понятная ошибка, не сбой.
     pub async fn stop(&self, id: &str) -> Result<CliReply, DaemonError> {
+        // Отменяем окна этой бутылки: их продолжения не должны отправить
+        // запоздалый код уже после Down.
+        let cancelled: Vec<_> = {
+            let mut pending = self.pending_otp.lock().await;
+            pending
+                .iter_mut()
+                .filter(|((bottle_id, _), _)| bottle_id == id)
+                .filter_map(|(_, challenge)| challenge.response.take())
+                .collect()
+        };
+        drop(cancelled);
         // Маршрутизация. Сначала runtime-состояние: host-сессия могла
         // остаться при удалённом/битом профиле, и её нужно разобрать
         // (T11 carried minor из T9/T10 — не отвечать «не запущена» на
@@ -1129,6 +1388,62 @@ impl BottleManager {
         *self.appliance_version.lock().await = Some(version.to_string());
     }
 
+    /// Активная проверка основного appliance: wake + Hello без Up и без
+    /// переимпорта уже установленной дистрибуции. Doctor вызывает её только
+    /// когда дистрибуция есть, поэтому чистая машина остаётся в lazy-import.
+    pub async fn probe_appliance(&self) -> Result<String, DaemonError> {
+        let handle = self.connect.connect().await?;
+        let version = handle.appliance_version.clone();
+        self.remember_appliance_version(&version).await;
+        Ok(version)
+    }
+
+    /// Выполняет Up как конечный автомат: между запросом Up и Ready может
+    /// быть любое число фактических challenge, каждый с новым request_id.
+    async fn send_up(
+        &self,
+        handle: &mut ApplianceHandle,
+        request: AgentRequest,
+    ) -> Result<AgentReply, String> {
+        let mut reply = handle
+            .send(request)
+            .await
+            .map_err(|error| error.to_string())?;
+        loop {
+            let AgentReply::OtpRequested {
+                id,
+                request_id,
+                prompt,
+            } = reply
+            else {
+                return Ok(reply);
+            };
+            match self.await_otp(&id, request_id, prompt).await {
+                Ok(code) => {
+                    let sent = handle
+                        .send(AgentRequest::SubmitOtp {
+                            id: id.clone(),
+                            request_id,
+                            code,
+                        })
+                        .await;
+                    self.finish_otp(&id, request_id).await;
+                    reply = sent.map_err(|error| error.to_string())?;
+                }
+                Err(reason) => {
+                    let _ = handle
+                        .send(AgentRequest::CancelOtp {
+                            id: id.clone(),
+                            request_id,
+                        })
+                        .await;
+                    self.finish_otp(&id, request_id).await;
+                    return Err(reason);
+                }
+            }
+        }
+    }
+
     /// Фаза 2 `start`: резерв портов, `Up` с текстом конфига → `Ready`,
     /// задачи проброса. При ошибке всё сделанное освобождается
     /// (резерв-слушатели дропаются — порты свободны). `instance` —
@@ -1169,30 +1484,29 @@ impl BottleManager {
         // бинды сохраняются — их порт изменить нельзя) и повтор ровно
         // один раз (RF#5). Повтор — то же поколение: instance у обеих
         // попыток одинаков. Креды уходят в оба Up.
-        let selection = match handle
-            .send(up_args(
-                profile,
-                protocol,
-                config.clone(),
-                &selection,
-                credentials.clone(),
-                instance,
-            )?)
+        let selection = match self
+            .send_up(
+                &mut handle,
+                up_args(
+                    profile,
+                    protocol,
+                    config.clone(),
+                    &selection,
+                    credentials.clone(),
+                    instance,
+                )?,
+            )
             .await
         {
             Ok(AgentReply::Ready { .. }) => selection,
             Ok(AgentReply::Error { code, .. }) if code == err::PORT_BUSY => {
                 tracing::warn!(id = %profile.id, "агент сообщил PORT_BUSY: перевыбор портов");
                 let retry = retry_ports(profile, selection)?;
-                match handle
-                    .send(up_args(
-                        profile,
-                        protocol,
-                        config,
-                        &retry,
-                        credentials,
-                        instance,
-                    )?)
+                match self
+                    .send_up(
+                        &mut handle,
+                        up_args(profile, protocol, config, &retry, credentials, instance)?,
+                    )
                     .await
                 {
                     Ok(AgentReply::Ready { .. }) => retry,
@@ -1288,6 +1602,21 @@ impl BottleManager {
             Err(error) => Err(error),
         }
     }
+}
+
+fn validate_otp(code: &str) -> Result<(), String> {
+    if code.trim().is_empty() {
+        return Err("введите одноразовый код".to_string());
+    }
+    if code.len() > 256 || code.chars().count() > 256 {
+        return Err("одноразовый код слишком длинный (максимум 256 символов)".to_string());
+    }
+    if code.contains(['\0', '\r', '\n']) {
+        return Err(
+            "одноразовый код должен быть одной строкой без управляющих символов".to_string(),
+        );
+    }
+    Ok(())
 }
 
 /// Снимок одной env-бутылки со всеми живыми портами.
@@ -1462,6 +1791,7 @@ fn up_args(
     let (username, password) = credentials
         .map(|c| (Some(c.username), Some(c.password)))
         .unwrap_or((None, None));
+    let otp = matches!(&profile.vpn, VpnConfig::Env { otp: true, .. });
     Ok(AgentRequest::Up(UpArgs {
         id: profile.id.clone(),
         protocol,
@@ -1472,6 +1802,7 @@ fn up_args(
         instance,
         username,
         password,
+        otp,
     }))
 }
 
@@ -1595,6 +1926,7 @@ mod tests {
             vpn: VpnConfig::Env {
                 protocol: TunnelProtocol::WireGuard,
                 config: config.to_string(),
+                otp: false,
             },
             expose: ExposeConfig {
                 socks5: 0,
@@ -2001,6 +2333,9 @@ mod tests {
                     bottles: Vec::new(),
                 },
                 AgentRequest::Shutdown => AgentReply::Ok,
+                AgentRequest::SubmitOtp { .. }
+                | AgentRequest::CancelOtp { .. }
+                | AgentRequest::PollOtp { .. } => AgentReply::Ok,
                 AgentRequest::Hello { .. } => AgentReply::Error {
                     code: err::BAD_REQUEST.to_string(),
                     message: "повторный Hello".to_string(),
@@ -2181,6 +2516,137 @@ mod tests {
         ))
     }
 
+    async fn otp_manager(data_root: &std::path::Path) -> Arc<BottleManager> {
+        let profile = env_profile("office-a", "wg.conf");
+        let registry = registry_with(&profile);
+        let fake = FakeAgent::spawn(UpBehavior::Ready).await;
+        manager_with(&registry, data_root, fake)
+    }
+
+    async fn wait_pending_otp(manager: &BottleManager, id: &str, request_id: u64) {
+        for _ in 0..100 {
+            if manager
+                .pending_otp
+                .lock()
+                .await
+                .contains_key(&(id.to_string(), request_id))
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("ожидание одноразового кода не зарегистрировано");
+    }
+
+    #[tokio::test]
+    async fn appliance_probe_performs_hello_and_remembers_version_without_up() {
+        let data = tempfile::tempdir().unwrap();
+        let registry = registry_with(&env_profile("office-a", "wg.conf"));
+        let fake = FakeAgent::spawn(UpBehavior::Ready).await;
+        let manager = manager_with(&registry, data.path(), fake.clone());
+        assert_eq!(manager.appliance_version().await, None);
+
+        let version = manager.probe_appliance().await.expect("Hello прошёл");
+
+        assert_eq!(version, "0.1.0-test");
+        assert_eq!(
+            manager.appliance_version().await.as_deref(),
+            Some(version.as_str())
+        );
+        assert!(
+            fake.journal.live.lock().unwrap().is_empty(),
+            "probe не создаёт бутылку"
+        );
+    }
+
+    #[tokio::test]
+    async fn otp_submit_is_correlated_and_allows_text_response() {
+        let data = tempfile::tempdir().unwrap();
+        let manager = otp_manager(data.path()).await;
+        let waiting = Arc::clone(&manager);
+        let task = tokio::spawn(async move {
+            waiting
+                .await_otp("office-a", 41, "Введите ответ".to_string())
+                .await
+        });
+        wait_pending_otp(&manager, "office-a", 41).await;
+
+        assert!(manager
+            .submit_otp("office-a", 42, OtpCode::new("wrong-request".to_string()))
+            .await
+            .is_err());
+        assert!(!task.is_finished(), "чужой request_id не закрывает окно");
+        manager
+            .submit_otp(
+                "office-a",
+                41,
+                OtpCode::new("response-with-text".to_string()),
+            )
+            .await
+            .unwrap();
+
+        let code = task.await.unwrap().unwrap();
+        assert_eq!(code.expose(), "response-with-text");
+        assert!(manager
+            .pending_otp
+            .lock()
+            .await
+            .get(&("office-a".to_string(), 41))
+            .is_some_and(|pending| pending.response.is_none()));
+        assert!(
+            manager.otp_snapshot().await.is_empty(),
+            "отвеченный challenge не должен повторно открываться у новой подписки"
+        );
+        assert!(
+            manager
+                .register_otp("office-a", 41, "Дубликат".to_string())
+                .await
+                .is_err(),
+            "in-flight challenge не должен регистрироваться повторно"
+        );
+        manager.finish_otp("office-a", 41).await;
+        assert!(manager.pending_otp.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn otp_cancel_wakes_waiter_without_a_code() {
+        let data = tempfile::tempdir().unwrap();
+        let manager = otp_manager(data.path()).await;
+        let waiting = Arc::clone(&manager);
+        let task = tokio::spawn(async move {
+            waiting
+                .await_otp("office-a", 7, "Введите код".to_string())
+                .await
+        });
+        wait_pending_otp(&manager, "office-a", 7).await;
+
+        manager.cancel_otp("office-a", 7).await.unwrap();
+        let error = task.await.unwrap().unwrap_err();
+        assert!(error.contains("отменён"), "{error}");
+        manager.finish_otp("office-a", 7).await;
+        assert!(manager.pending_otp.lock().await.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn otp_wait_has_a_timeout_and_cleans_pending_state() {
+        let data = tempfile::tempdir().unwrap();
+        let manager = otp_manager(data.path()).await;
+        let waiting = Arc::clone(&manager);
+        let task = tokio::spawn(async move {
+            waiting
+                .await_otp("office-a", 9, "Введите код".to_string())
+                .await
+        });
+        wait_pending_otp(&manager, "office-a", 9).await;
+
+        tokio::time::advance(OTP_RESPONSE_TIMEOUT).await;
+        let error = task.await.unwrap().unwrap_err();
+        assert!(error.contains("истекло"), "{error}");
+        assert!(manager.cancel_otp("office-a", 9).await.is_err());
+        manager.finish_otp("office-a", 9).await;
+        assert!(manager.pending_otp.lock().await.is_empty());
+    }
+
     /// Менеджер над реестром и фейк-агентом с инъекциями живучести
     /// (сжатый бэкофф reconnect для таймлайнов health-цикла).
     fn manager_with_timing(
@@ -2337,6 +2803,7 @@ mod tests {
         profile.vpn = VpnConfig::Env {
             protocol: TunnelProtocol::OpenVpn,
             config: "yorus.conf".to_string(),
+            otp: false,
         };
         let registry = crate::registry::Registry::new_shared();
         registry.write().expect("реестр").upsert(FullProfile {
@@ -2402,6 +2869,7 @@ mod tests {
         profile.vpn = VpnConfig::Env {
             protocol: TunnelProtocol::OpenVpn,
             config: "ovpn.conf".to_string(),
+            otp: false,
         };
         let registry = crate::registry::Registry::new_shared();
         registry.write().expect("реестр").upsert(FullProfile {
@@ -3211,10 +3679,10 @@ mod tests {
             .is_empty());
     }
 
-    /// Новая подписка сразу получает уже существующий рантайм: GUI не
-    /// обязан быть подключённым в момент перехода бутылки в up.
+    /// Новая подписка сразу получает уже существующий рантайм и OTP: GUI не
+    /// обязано быть подключённым в момент перехода бутылки или появления challenge.
     #[tokio::test]
-    async fn subscribe_sends_existing_runtime_snapshot() {
+    async fn subscribe_sends_existing_runtime_and_otp_snapshot() {
         let tmp = tempfile::tempdir().unwrap();
         let registry = registry_with(&env_profile("office-a", "wg.conf"));
         let fake = FakeAgent::spawn(UpBehavior::Ready).await;
@@ -3231,6 +3699,14 @@ mod tests {
                 health_degraded: false,
                 listeners: None,
                 tasks: JoinSet::new(),
+            },
+        );
+        let (otp_tx, _otp_rx) = tokio::sync::oneshot::channel();
+        manager.pending_otp.lock().await.insert(
+            ("office-a".to_string(), 41),
+            PendingOtp {
+                prompt: "Введите код".to_string(),
+                response: Some(otp_tx),
             },
         );
         let daemon = crate::test_daemon(tmp.path(), "tok", Some(manager));
@@ -3276,6 +3752,23 @@ mod tests {
                     if id == "office-a" && state == "up"
             ),
             "начальный снимок: {event:?}"
+        );
+        let otp_frame = tokio::time::timeout(Duration::from_secs(2), reader.next())
+            .await
+            .expect("OTP-снимок в пределах тайм-аута")
+            .expect("кадр OTP-снимка")
+            .expect("OTP-снимок разбирается");
+        let otp_event: bottle_core::ipc::DaemonEvent = serde_json::from_value(otp_frame).unwrap();
+        assert!(
+            matches!(
+                otp_event,
+                bottle_core::ipc::DaemonEvent::OtpRequested {
+                    ref id,
+                    request_id: 41,
+                    ref prompt,
+                } if id == "office-a" && prompt == "Введите код"
+            ),
+            "ожидающий challenge воспроизведён: {otp_event:?}"
         );
         shutdown.cancel();
         task.await.unwrap();
@@ -3734,6 +4227,7 @@ mod tests {
         ngate.vpn = VpnConfig::Env {
             protocol: TunnelProtocol::Ngate,
             config: "console_client.ini".to_string(),
+            otp: false,
         };
         registry
             .write()

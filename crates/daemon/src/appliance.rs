@@ -1357,6 +1357,9 @@ mod tests {
                             bottles: Vec::new(),
                         },
                         AgentRequest::Down { .. } | AgentRequest::Shutdown => AgentReply::Ok,
+                        AgentRequest::SubmitOtp { .. }
+                        | AgentRequest::CancelOtp { .. }
+                        | AgentRequest::PollOtp { .. } => AgentReply::Ok,
                         AgentRequest::Hello { .. } => AgentReply::Error {
                             code: err::BAD_REQUEST.to_string(),
                             message: "повторный Hello".to_string(),
@@ -2229,6 +2232,7 @@ mod tests {
             instance: 0,
             username: None,
             password: None,
+            otp: false,
         });
         assert_eq!(
             handle.send(up).await.expect("Up отвечает"),

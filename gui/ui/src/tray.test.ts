@@ -28,10 +28,20 @@ describe("buildTrayEntries", () => {
       id: "a",
       label: "a — Офис А (работает)",
       running: true,
+      rdp_port: null,
     });
     expect(entries[1]?.running).toBe(false);
     expect(entries[1]?.label).toBe("b — Корп (остановлена)");
     expect(entries[2]?.label).toBe("c — (без имени) (деградация)");
+  });
+
+  it("RDP попадает в меню только при работающей бутылке с пробросом", () => {
+    const entries = buildTrayEntries([
+      row({ id: "a", state: "up", forwards: [{ port: 13389, target: "10.0.0.2:3389" }] }),
+      row({ id: "b", state: "stopped", forwards: [{ port: 23389, target: "10.0.0.3:3389" }] }),
+      row({ id: "c", state: "degraded", forwards: [{ port: 33389, target: "10.0.0.4:3389" }] }),
+    ]);
+    expect(entries.map((entry) => entry.rdp_port)).toEqual([13389, null, 33389]);
   });
 
   it("пустой список — пустой набор записей", () => {
@@ -51,6 +61,33 @@ describe("handleTrayEvent", () => {
     expect(actions).toEqual([
       { id: "a", action: "start" },
       { id: "b", action: "stop" },
+    ]);
+  });
+
+  it("RDP и общие действия маршрутизируются в свои обработчики", () => {
+    const calls: string[] = [];
+    const handlers = {
+      onBottleAction: () => undefined,
+      onRdp: (id: string, port: number) => calls.push(`rdp:${id}:${port}`),
+      onRefresh: () => calls.push("refresh"),
+      onDoctor: () => calls.push("doctor"),
+      onDaemonStart: () => calls.push("daemon-start"),
+      onDaemonStop: () => calls.push("daemon-stop"),
+      onOpenLogs: () => calls.push("logs"),
+    };
+    handleTrayEvent({ kind: "rdp", id: "a", port: 13389 }, handlers);
+    handleTrayEvent({ kind: "refresh" }, handlers);
+    handleTrayEvent({ kind: "doctor" }, handlers);
+    handleTrayEvent({ kind: "daemon_start" }, handlers);
+    handleTrayEvent({ kind: "daemon_stop" }, handlers);
+    handleTrayEvent({ kind: "open_logs" }, handlers);
+    expect(calls).toEqual([
+      "rdp:a:13389",
+      "refresh",
+      "doctor",
+      "daemon-start",
+      "daemon-stop",
+      "logs",
     ]);
   });
 

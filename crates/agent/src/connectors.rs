@@ -574,6 +574,7 @@ mod tests {
             instance: 1,
             username: Some("user@corp".to_string()),
             password: Some("s3cret".to_string()),
+            otp: false,
         }
     }
 

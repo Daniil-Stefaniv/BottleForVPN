@@ -41,7 +41,25 @@ pub async fn run(
         .and_then(|path| std::fs::read_to_string(path).ok());
 
     let installed = matches!(wsl_list.as_deref(), Ok(listing) if is_installed(listing));
-    let appliance_version = manager.appliance_version().await;
+    let mut appliance_version = manager.appliance_version().await;
+    // Если дистрибуция уже есть, Hello обязателен: сохранённая версия из
+    // прошлого handshake не доказывает совместимость текущего rootfs.
+    // При отсутствии дистрибуции пробу не делаем — первый импорт остаётся
+    // отложенным до старта первой бутылки.
+    let probe_error = if installed {
+        match manager.probe_appliance().await {
+            Ok(version) => {
+                appliance_version = Some(version);
+                None
+            }
+            Err(error) => {
+                appliance_version = None;
+                Some(error)
+            }
+        }
+    } else {
+        None
+    };
     let profiles: Vec<BottleProfile> = {
         let registry = registry.read().expect("реестр профилей");
         registry
@@ -54,9 +72,15 @@ pub async fn run(
 
     let mut items = check_wsl(&wsl_status, &wsl_list, &wslconfig);
     items.push(check_wsl_version(&wsl_version));
-    items.push(check_appliance(installed, &appliance_version));
+    items.push(match &probe_error {
+        Some(error) => check_appliance_probe_error(error),
+        None => check_appliance(installed, &appliance_version),
+    });
     items.push(check_service(crate::svc_client::svc_pipe_exists()));
-    items.push(check_agent(installed, &appliance_version));
+    items.push(match &probe_error {
+        Some(error) => check_agent_probe_error(error),
+        None => check_agent(installed, &appliance_version),
+    });
     items.push(check_profiles(&profiles));
 
     let probes = probe_fixed_ports(&profiles, &live_ports).await;
@@ -221,7 +245,39 @@ pub fn check_wsl_version(version: &io::Result<String>) -> CheckItem {
         },
     }
 }
-/// последнего handshake (если сессия уже подключалась).
+/// Ошибка активного Hello: несовместимость — отдельный машиночитаемый по
+/// тексту сигнал GUI для управляемого обновления; остальные сбои не должны
+/// запускать деструктивный переимпорт автоматически.
+fn check_appliance_probe_error(error: &crate::error::DaemonError) -> CheckItem {
+    use crate::error::DaemonError;
+    let incompatible = matches!(error, DaemonError::ApplianceIncompatible);
+    CheckItem {
+        code: "appliance".to_string(),
+        status: if incompatible {
+            CheckStatus::Fail
+        } else {
+            CheckStatus::Warn
+        },
+        detail: if incompatible {
+            error.to_string()
+        } else {
+            format!("Не удалось проверить апплаенс: {error}")
+        },
+    }
+}
+
+/// Агент не прошёл активную пробу; конкретная причина уже показана строкой
+/// `appliance`, здесь не утверждаем, что старая сохранённая версия работает.
+fn check_agent_probe_error(error: &crate::error::DaemonError) -> CheckItem {
+    CheckItem {
+        code: "agent".to_string(),
+        status: CheckStatus::Warn,
+        detail: format!("Агент апплаенса не прошёл проверку: {error}"),
+    }
+}
+
+/// Проверка appliance по установленности и версии последнего успешного
+/// handshake (если активная проба не дала ошибку).
 pub fn check_appliance(installed: bool, version: &Option<String>) -> CheckItem {
     match (installed, version) {
         (false, _) => CheckItem {
@@ -262,13 +318,10 @@ pub fn check_service(present: bool) -> CheckItem {
     }
 }
 
-/// Проверка агента аплаенса — пассивная (finding 2 финального
-/// ревью M3): doctor не будит WSL и не импортирует аплаенс.
-/// `installed && connected` (версия известна из handshake текущей
-/// сессии) → ok; импортирован, но сессия не подключалась → warn
-/// (проверка отложена к первому старту); не импортирован → warn.
-/// Несовместимая версия проявляется отказом handshake при старте —
-/// с понятной подсказкой `bottle upgrade` (спека §8).
+/// Оценка агента после активной пробы: `installed && connected` → ok.
+/// Если дистрибуции нет, doctor её не импортирует и VM не будит.
+/// Ошибка Hello обрабатывается отдельно [`check_agent_probe_error`]:
+/// несовместимая версия больше не ждёт ручного старта бутылки.
 pub fn check_agent(installed: bool, version: &Option<String>) -> CheckItem {
     match (installed, version) {
         (true, Some(version)) => CheckItem {
@@ -365,6 +418,7 @@ mod tests {
             vpn: VpnConfig::Env {
                 protocol: TunnelProtocol::WireGuard,
                 config: format!("{id}.conf"),
+                otp: false,
             },
             expose: ExposeConfig {
                 socks5,
@@ -507,6 +561,22 @@ mod tests {
         assert_eq!(item.status, CheckStatus::Ok);
     }
 
+    #[test]
+    fn incompatible_probe_is_fail_with_gui_upgrade_signal() {
+        let item = check_appliance_probe_error(&crate::error::DaemonError::ApplianceIncompatible);
+        assert_eq!(item.status, CheckStatus::Fail);
+        assert!(item.detail.contains("Апплайенс несовместим"));
+    }
+
+    #[test]
+    fn unrelated_probe_error_does_not_look_like_incompatibility() {
+        let item = check_appliance_probe_error(&crate::error::DaemonError::ApplianceTimeout {
+            timeout: std::time::Duration::from_secs(3),
+        });
+        assert_eq!(item.status, CheckStatus::Warn);
+        assert!(!item.detail.contains("Апплайенс несовместим"));
+    }
+
     // ---------------------------------------------------------------
     // service: служба есть (host-бутылки доступны) / нет (env-only).
     // ---------------------------------------------------------------
@@ -530,10 +600,8 @@ mod tests {
     }
 
     // ---------------------------------------------------------------
-    // agent: пассивная оценка (finding 2 финального ревью M3) —
-    // doctor НЕ будит WSL: живая проба = ensure_appliance (импорт,
-    // boot VM, 30 с бюджета) — побочный эффект и таймаут CLI на
-    // чистой машине. Оценка по версии из handshake текущей сессии.
+    // agent: успешная активная проба → ok; на чистой машине импорт
+    // по-прежнему отложен до первого старта, VM без нужды не будится.
     // ---------------------------------------------------------------
 
     #[test]
