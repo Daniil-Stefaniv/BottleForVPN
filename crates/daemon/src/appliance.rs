@@ -502,6 +502,7 @@ async fn connect_and_handshake(
 ) -> Result<ApplianceHandle, DaemonError> {
     wake(wsl).await?;
     let vm_ip = appliance_ip(wsl, connect_timeout).await?;
+    tracing::info!(%vm_ip, port, "подключаюсь к агенту аплаенса");
     let stream = connect_with_retries(vm_ip, port, connect_timeout).await?;
     let mut conn = Framed::new(stream, AgentCodec);
     let (_, appliance_version) = handshake(&mut conn, token, connect_timeout).await?;
@@ -819,11 +820,17 @@ async fn appliance_ip(wsl: &dyn WslRunner, timeout: Duration) -> Result<Ipv4Addr
     }
 }
 
-/// Первый IPv4 из вывода `ip -4 -o addr show scope global`:
+/// Первый не-loopback IPv4 из вывода `ip -4 -o addr show scope global`:
 /// строки вида "2: eth0    inet 172.25.144.7/20 brd ... scope global eth0".
+/// WSL с DNS-туннелированием назначает `10.255.255.254/32` интерфейсу `lo`
+/// со scope global; этот служебный адрес недоступен с Windows-хоста.
 fn parse_global_ipv4(out: &str) -> Option<Ipv4Addr> {
     for line in out.lines() {
         let mut parts = line.split_whitespace();
+        let _index = parts.next();
+        if parts.next() == Some("lo") {
+            continue;
+        }
         while let Some(part) = parts.next() {
             if part != "inet" {
                 continue;
@@ -2285,6 +2292,20 @@ mod tests {
             "токен не hex: {first}"
         );
         assert_ne!(first, second, "каждая установка получает свой токен");
+    }
+
+    #[test]
+    fn global_ipv4_skips_wsl_loopback_dns() {
+        // Фактический порядок адресов windows-latest CI: служебный DNS-адрес
+        // WSL на lo идёт перед адресом аплаенса на eth0.
+        let out = concat!(
+            "1: lo    inet 10.255.255.254/32 brd 10.255.255.254 scope global lo\\       valid_lft forever preferred_lft forever\n",
+            "2: eth0    inet 172.18.197.76/20 brd 172.18.207.255 scope global eth0\\       valid_lft forever preferred_lft forever\n",
+        );
+        assert_eq!(
+            parse_global_ipv4(out),
+            Some(Ipv4Addr::new(172, 18, 197, 76))
+        );
     }
 
     // ---------------------------------------------------------------
