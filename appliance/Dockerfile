@@ -44,7 +44,7 @@ RUN cargo build --target x86_64-unknown-linux-musl \
 # агента — ip netns exec <ns> wireguard-go) отсутствует в репозиториях 3.20.
 FROM --platform=linux/amd64 alpine:3.22
 RUN apk add --no-cache \
-    wireguard-go wireguard-tools openvpn openconnect ppp \
+    wireguard-go wireguard-tools openvpn openconnect openssl ppp \
     iproute2 iptables iptables-legacy ca-certificates
 COPY --from=openfortivpn-builder /openfortivpn/usr/bin/openfortivpn /usr/bin/openfortivpn
 COPY --from=snx-builder /src/target/x86_64-unknown-linux-musl/lto/snx-rs /usr/bin/snx-rs

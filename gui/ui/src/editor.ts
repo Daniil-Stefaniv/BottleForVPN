@@ -12,6 +12,7 @@ import {
   isTunnelProtocol,
   protocolConfigHint,
   protocolSupportsCredentials,
+  protocolSupportsOtp,
 } from "./protocols";
 import type {
   BottleEditorDataWire,
@@ -142,6 +143,7 @@ const EMPTY_VPN_FORM_VALUES: VpnFormValues = {
   openVpnProto: "",
   snxTunnel: "",
   authGroup: "",
+  openConnectTls: "",
   loginType: "",
   trustedCert: "",
   wgAddress: "",
@@ -290,6 +292,7 @@ function buildDom(root: HTMLElement): EditorRefs {
               ${configField("Транспорт", "e-cfg-openvpn-proto", `<select id="e-cfg-openvpn-proto"><option value="udp">UDP</option><option value="tcp-client">TCP</option></select>`, "openvpn", false, "openvpn")}
               ${configField("Тип туннеля", "e-cfg-snx-tunnel", `<select id="e-cfg-snx-tunnel"><option value="ipsec">IPsec</option><option value="ssl">SSL</option></select>`, "snx-rs", false, "snx-rs")}
               ${configField("Auth group", "e-cfg-auth-group", `<input id="e-cfg-auth-group" autocomplete="off" />`, "openconnect")}
+              ${configField("Версия TLS", "e-cfg-open-connect-tls", `<select id="e-cfg-open-connect-tls"><option value="auto">Автоматически</option><option value="1.2">Только TLS 1.2 (старые Cisco)</option></select><p class="field-hint">Выберите TLS 1.2, если подключение зависает на SSL negotiation.</p>`, "openconnect")}
               ${configField("Login type", "e-cfg-login-type", `<input id="e-cfg-login-type" autocomplete="off" />`, "snx-rs", false, "snx-rs")}
               ${configField("Отпечаток сертификата", "e-cfg-trusted-cert", `<input id="e-cfg-trusted-cert" autocomplete="off" />`, "openconnect openfortivpn")}
               ${configField("Address интерфейса", "e-cfg-wg-address", `<input id="e-cfg-wg-address" autocomplete="off" placeholder="10.0.0.2/32" />`, "wireguard", false, "wireguard")}
@@ -333,9 +336,8 @@ function buildDom(root: HTMLElement): EditorRefs {
               VPN использует второй фактор (одноразовый код)
             </label>
             <p class="field-hint">
-              Для OpenVPN/Pritunl. Погребок покажет окно только когда Linux-клиент
-              действительно запросит код, в том числе при повторной аутентификации.
-              Сам код не сохраняется.
+              Для OpenVPN/Pritunl и Cisco AnyConnect/OpenConnect. Погребок покажет окно
+              только когда Linux-клиент действительно запросит код. Сам код не сохраняется.
             </p>
           </div>
         </div>
@@ -583,6 +585,7 @@ export async function mountEditor(root: HTMLElement): Promise<void> {
     openVpnProto: configInput("openVpnProto").value,
     snxTunnel: configInput("snxTunnel").value,
     authGroup: configInput("authGroup").value,
+    openConnectTls: configInput("openConnectTls").value,
     loginType: configInput("loginType").value,
     trustedCert: configInput("trustedCert").value,
     wgAddress: configInput("wgAddress").value,
@@ -645,7 +648,7 @@ export async function mountEditor(root: HTMLElement): Promise<void> {
 
   const syncCredsRow = (): void => {
     refs.credsRow.hidden = !protocolSupportsCredentials(refs.protocol.value);
-    refs.otpRow.hidden = refs.protocol.value !== "openvpn";
+    refs.otpRow.hidden = !protocolSupportsOtp(refs.protocol.value);
     if (isTunnelProtocol(refs.protocol.value)) {
       refs.configProtocolHint.textContent = protocolConfigHint(refs.protocol.value);
     }
@@ -775,7 +778,7 @@ export async function mountEditor(root: HTMLElement): Promise<void> {
       args.protocol = isTunnelProtocol(refs.protocol.value)
         ? refs.protocol.value
         : "wireguard";
-      args.otp = args.protocol === "openvpn" && refs.otp.checked;
+      args.otp = protocolSupportsOtp(args.protocol) && refs.otp.checked;
       const config = refs.config.value.trim();
       if (config !== "") {
         args.config_path = config;

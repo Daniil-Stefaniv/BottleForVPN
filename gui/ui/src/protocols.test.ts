@@ -4,6 +4,7 @@ import {
   protocolConfigHint,
   protocolLabel,
   protocolSupportsCredentials,
+  protocolSupportsOtp,
   TUNNEL_PROTOCOLS,
 } from "./protocols";
 
@@ -40,5 +41,12 @@ describe("метаданные env-протоколов", () => {
     }
     expect(protocolSupportsCredentials(null)).toBe(false);
     expect(protocolSupportsCredentials("unknown-vpn")).toBe(false);
+  });
+
+  it("интерактивный OTP поддерживают OpenVPN и OpenConnect", () => {
+    for (const protocol of TUNNEL_PROTOCOLS) {
+      expect(protocolSupportsOtp(protocol)).toBe(protocol === "openvpn" || protocol === "openconnect");
+    }
+    expect(protocolSupportsOtp(null)).toBe(false);
   });
 });

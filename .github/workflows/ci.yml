@@ -66,13 +66,12 @@ jobs:
           New-Item -ItemType Directory -Force target/release | Out-Null
           New-Item -ItemType File -Force pogrebok-rootfs.tar.gz, pogrebok-gui.exe | Out-Null
           New-Item -ItemType File -Force target/release/pogrebok.exe, target/release/pogrebok-daemon.exe, target/release/pogrebok-svc.exe | Out-Null
-          wix build -arch x64 `
-            -d ProductVersion=0.0.0-smoke `
-            -d BuildDir="$((Resolve-Path target/release/).Path)\" `
-            -d RootfsPath="$((Resolve-Path pogrebok-rootfs.tar.gz).Path)" `
-            -d GuiExePath="$((Resolve-Path pogrebok-gui.exe).Path)" `
-            -o msi-smoke.msi installer/msi/Pogrebok.wxs
-          if ($LASTEXITCODE -ne 0 -or -not (Test-Path msi-smoke.msi)) { throw 'wix build не прошёл' }
+          & installer/msi/build-msi.ps1 `
+            -RootfsPath pogrebok-rootfs.tar.gz `
+            -GuiExePath pogrebok-gui.exe `
+            -OutDir msi-smoke
+          $msi = (Get-ChildItem msi-smoke/*.msi | Select-Object -First 1).FullName
+          & installer/msi/test-msi-prerequisites.ps1 -MsiPath $msi
 
   # macOS-гейт (M4 Task 8, Review Focus #5): три таргета зелёные в
   # каждом PR — ubuntu, windows, macos-latest (arm64). Юнит-тесты включая
@@ -262,6 +261,11 @@ jobs:
       - name: MSI-сборка
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File installer/msi/build-msi.ps1 -RootfsPath pogrebok-rootfs.tar.gz -GuiExePath pogrebok-gui.exe
+      - name: Проверить зависимости MSI
+        shell: powershell
+        run: |
+          $msi = (Get-ChildItem artifacts/*.msi | Select-Object -First 1).FullName
+          & installer/msi/test-msi-prerequisites.ps1 -MsiPath $msi
       - name: SHA256SUMS
         shell: pwsh
         run: |
@@ -288,7 +292,7 @@ jobs:
           body: |
             Погребок ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
 
-            - MSI (полная установка: служба маршрутов, WSL, PATH, GUI с ярлыком в меню Пуск; один UAC)
+            - MSI (полная установка: служба маршрутов, WSL, WebView2 при отсутствии, PATH, GUI с ярлыком в меню Пуск; один UAC)
             - Portable ZIP (без прав администратора; только env-бутылки; pogrebok-gui.exe в комплекте)
 
             Внимание: установщики не подписаны — SmartScreen покажет
@@ -331,6 +335,16 @@ jobs:
           $dir = 'C:\Program Files\Pogrebok'
           foreach ($f in 'pogrebok.exe','pogrebok-daemon.exe','pogrebok-svc.exe','pogrebok-gui.exe','appliance\pogrebok-rootfs.tar.gz') {
             if (-not (Test-Path (Join-Path $dir $f))) { throw "нет файла: $f" }
+          }
+          # На runner Runtime может быть предустановлен, поэтому встраивание и
+          # условие custom action отдельно проверяет test-msi-prerequisites.ps1.
+          $webViewClient = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $webViewVersions = @(
+            "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\$webViewClient",
+            "HKCU:\Software\Microsoft\EdgeUpdate\Clients\$webViewClient"
+          ) | ForEach-Object { (Get-ItemProperty -Path $_ -Name pv -ErrorAction SilentlyContinue).pv }
+          if (@($webViewVersions | Where-Object { $_ -and $_ -ne '0.0.0.0' }).Count -eq 0) {
+            throw 'WebView2 Runtime отсутствует после установки MSI'
           }
           if (-not (Test-Path "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Погребок.lnk")) {
             throw 'нет ярлыка Погребка в меню Пуск'

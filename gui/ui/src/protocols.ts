@@ -36,6 +36,10 @@ export function protocolSupportsCredentials(protocol: string | null): boolean {
   return protocol !== null && isTunnelProtocol(protocol) && protocol !== "wireguard";
 }
 
+export function protocolSupportsOtp(protocol: string | null): boolean {
+  return protocol === "openvpn" || protocol === "openconnect";
+}
+
 export function protocolConfigHint(protocol: TunnelProtocol): string {
   switch (protocol) {
     case "wireguard":

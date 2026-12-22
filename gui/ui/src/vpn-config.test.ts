@@ -107,14 +107,16 @@ describe("генерация конфигов", () => {
     expect(regenerated).toContain("remote vpn2.example.com 905 udp");
   });
 
-  it("OpenConnect: HTTPS, authgroup и servercert", () => {
+  it("OpenConnect: HTTPS, authgroup, servercert и режим TLS 1.2", () => {
     const text = generateVpnConfig("openconnect", {
       ...values("openconnect"),
       authGroup: "Employees",
       trustedCert: "sha256:test",
+      openConnectTls: "1.2",
       extra: "no-dtls = true",
     }, false);
-    expect(text).toBe("server = https://vpn.example.com\nauthgroup = Employees\nservercert = sha256:test\nno-dtls = true\n");
+    expect(text).toBe("server = https://vpn.example.com\nauthgroup = Employees\nservercert = sha256:test\npogrebokTlsMax = TLSv1.2\nno-dtls = true\n");
+    expect(parseVpnConfig("openconnect", text).openConnectTls).toBe("1.2");
   });
 
   it("Forti: trusted-cert и произвольные директивы", () => {

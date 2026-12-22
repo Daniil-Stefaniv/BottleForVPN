@@ -7,6 +7,7 @@ export interface VpnFormValues {
   openVpnProto: string;
   snxTunnel: string;
   authGroup: string;
+  openConnectTls: string;
   loginType: string;
   trustedCert: string;
   wgAddress: string;
@@ -53,6 +54,7 @@ export function defaultVpnFormValues(protocol: TunnelProtocol): VpnFormValues {
     openVpnProto: "udp",
     snxTunnel: "ipsec",
     authGroup: "",
+    openConnectTls: "auto",
     loginType: "vpn_Username_Password",
     trustedCert: "",
     wgAddress: "",
@@ -219,6 +221,9 @@ export function generateVpnConfig(
       }
       if (serverCert !== "") {
         lines.push(`servercert = ${serverCert}`);
+      }
+      if (values.openConnectTls === "1.2") {
+        lines.push("pogrebokTlsMax = TLSv1.2");
       }
       lines.push(...extraLines(values.extra));
       break;
@@ -433,6 +438,9 @@ export function parseVpnConfig(
     switch (item.key) {
       case "server": values.gateway = item.value; break;
       case "authgroup": values.authGroup = item.value; break;
+      case "pogreboktlsmax":
+        values.openConnectTls = /^(?:1\.2|tlsv1\.2)$/i.test(item.value) ? "1.2" : "auto";
+        break;
       case "servercert":
       case "trusted-cert": values.trustedCert = item.value; break;
       case "host": values.gateway = item.value; break;

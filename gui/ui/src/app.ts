@@ -139,7 +139,12 @@ const pendingActions = new Map<string, BottleAction>();
 /** Локальные запуски MSTSC: оранжевая заливка до остановки соответствующей бутылки. */
 const rdpLaunchedIds = new Set<string>();
 
-let daemonDown = false;
+// До первого успешного daemonConnect демон считается недоступным: команды
+// бутылкам нельзя отправлять со старым токеном, пока идёт автозапуск.
+let daemonDown = true;
+
+/** Один запуск демона на весь GUI: автозапуск, кнопка и remedy делят операцию. */
+let daemonStart: Promise<void> | null = null;
 
 /** Одно обновление апплаенса на весь GUI: старт/диагностика/кнопка делят операцию. */
 let applianceUpgrade: Promise<void> | null = null;
@@ -539,8 +544,18 @@ export function executeRemedy(remedy: Remedy): void {
   }
 }
 
-/** «Запустить демона»: спавн pogrebok-daemon, затем подключение и sync. */
-export async function onStartDaemon(): Promise<void> {
+/** «Запустить демона»: повторные вызовы ждут уже идущий запуск. */
+export function onStartDaemon(): Promise<void> {
+  if (daemonStart === null) {
+    daemonStart = startDaemon().finally(() => {
+      daemonStart = null;
+    });
+  }
+  return daemonStart;
+}
+
+/** Спавн pogrebok-daemon, затем подключение и sync с новым токеном. */
+async function startDaemon(): Promise<void> {
   if (daemonApi === null) {
     return;
   }

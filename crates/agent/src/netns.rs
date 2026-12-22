@@ -5,12 +5,13 @@
 //! только под root внутри аплаенса (Linux); на других платформах код
 //! компилируется, но операции завершаются ошибкой.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 
 use bottle_core::profile::validate_id;
 use bottle_core::protocol::ForwardPort;
@@ -130,6 +131,10 @@ pub struct NetnsHandle {
     pub helper_child: Option<Child>,
     /// Задачи мостов в default namespace (SOCKS5 + пробросы).
     pub bridge_tasks: JoinSet<()>,
+    /// IPv4 VPN-шлюза, для которого legacy OpenConnect держит /32 с MTU 1400.
+    /// Счётчик ссылок общий: соседняя бутылка к тому же шлюзу не даёт удалить
+    /// маршрут раньше времени.
+    pub openconnect_gateway: Option<Ipv4Addr>,
 }
 
 /// Поднимает network namespace бутылки `id` на слоте `slot`.
@@ -214,6 +219,7 @@ pub async fn netns_up(
             tunnel_child: None,
             helper_child: None,
             bridge_tasks,
+            openconnect_gateway: None,
         }),
         Err(error) => {
             // Исходная ошибка важнее отказов очистки.
@@ -278,6 +284,7 @@ pub fn netns_down(handle: NetnsHandle) -> Result<(), AgentError> {
         tunnel_child,
         helper_child,
         mut bridge_tasks,
+        openconnect_gateway,
         ..
     } = handle;
 
@@ -304,10 +311,13 @@ pub fn netns_down(handle: NetnsHandle) -> Result<(), AgentError> {
 
     bridge_tasks.abort_all();
 
-    run_cmd("ip", &["netns", "del", &ns_name])?;
+    let namespace_result = run_cmd("ip", &["netns", "del", &ns_name]);
     remove_netns_etc(&ns_name);
     let (host_veth, _) = veth_names(slot.idx);
     wait_host_veth_gone(&host_veth);
+    // Даже ошибка удаления namespace не должна оставлять route-lease.
+    release_openconnect_gateway(openconnect_gateway);
+    namespace_result?;
     Ok(())
 }
 
@@ -438,6 +448,181 @@ fn relay_exe_path() -> Result<PathBuf, AgentError> {
     match std::env::var_os(RELAY_EXE_ENV) {
         Some(path) => Ok(PathBuf::from(path)),
         None => std::env::current_exe().map_err(AgentError::from),
+    }
+}
+
+/// Scoped MTU применяется только к legacy OpenConnect: у проверенного Cisco
+/// handshake с ClientHello через WSL зависает при MTU 1500, а 1400 проходит.
+const OPENCONNECT_PATH_MTU: u16 = 1400;
+/// Свой protocol позволяет boot_cleanup удалить только маршруты Погребка,
+/// оставшиеся после аварийного завершения прошлого процесса агента.
+const OPENCONNECT_ROUTE_PROTOCOL: &str = "103";
+
+#[derive(Debug)]
+struct OpenconnectRouteLease {
+    users: usize,
+    previous: Option<String>,
+}
+
+static OPENCONNECT_ROUTE_LEASES: Mutex<BTreeMap<Ipv4Addr, OpenconnectRouteLease>> =
+    Mutex::new(BTreeMap::new());
+
+/// Держит /32 до VPN-шлюза с MTU 1400, пока жива хотя бы одна legacy-бутылка.
+/// Адрес уже выбран и закреплён через `openconnect --resolve`, поэтому маршрут
+/// всегда относится к тому же endpoint, к которому подключается клиент.
+pub(crate) fn acquire_openconnect_gateway(
+    handle: &mut NetnsHandle,
+    gateway: Ipv4Addr,
+) -> Result<(), AgentError> {
+    if handle.openconnect_gateway == Some(gateway) {
+        return Ok(());
+    }
+    if handle.openconnect_gateway.is_some() {
+        return Err(AgentError::InvalidConfig(
+            "для одной бутылки уже закреплён другой VPN-шлюз".to_string(),
+        ));
+    }
+
+    let mut leases = OPENCONNECT_ROUTE_LEASES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(lease) = leases.get_mut(&gateway) {
+        lease.users += 1;
+        handle.openconnect_gateway = Some(gateway);
+        return Ok(());
+    }
+
+    let gateway_text = gateway.to_string();
+    let current = run_cmd("ip", &["route", "get", &gateway_text])?;
+    let replacement = openconnect_route_replace_args(gateway, &current)?;
+    let existing = run_cmd("ip", &["route", "show", &format!("{gateway}/32")])?;
+    let previous = existing
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_string);
+    let args: Vec<&str> = replacement.iter().map(String::as_str).collect();
+    run_cmd("ip", &args)?;
+    leases.insert(gateway, OpenconnectRouteLease { users: 1, previous });
+    handle.openconnect_gateway = Some(gateway);
+    Ok(())
+}
+
+/// Освобождает маршрут только после остановки последней бутылки шлюза.
+fn release_openconnect_gateway(gateway: Option<Ipv4Addr>) {
+    let Some(gateway) = gateway else {
+        return;
+    };
+    let previous = {
+        let mut leases = OPENCONNECT_ROUTE_LEASES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(lease) = leases.get_mut(&gateway) else {
+            return;
+        };
+        lease.users -= 1;
+        if lease.users > 0 {
+            return;
+        }
+        leases.remove(&gateway).and_then(|lease| lease.previous)
+    };
+
+    let result = if let Some(previous) = previous {
+        let original: Vec<&str> = previous.split_whitespace().collect();
+        let mut args = vec!["route", "replace"];
+        args.extend(original);
+        run_cmd("ip", &args)
+    } else {
+        run_cmd(
+            "ip",
+            &[
+                "route",
+                "del",
+                &format!("{gateway}/32"),
+                "proto",
+                OPENCONNECT_ROUTE_PROTOCOL,
+            ],
+        )
+    };
+    if let Err(error) = result {
+        tracing::warn!(%error, %gateway, "не удалось освободить маршрут OpenConnect");
+    }
+}
+
+/// Строит точечный маршрут по фактическому next-hop из `ip route get`.
+/// Глобальный MTU eth0 и маршруты остальных VPN не изменяются.
+fn openconnect_route_replace_args(
+    gateway: Ipv4Addr,
+    route_get: &str,
+) -> Result<Vec<String>, AgentError> {
+    let mut tokens = route_get.split_whitespace();
+    let destination = tokens.next().unwrap_or_default();
+    if destination != gateway.to_string() {
+        return Err(AgentError::TunnelFailed(format!(
+            "ip route get вернул неожиданный маршрут до {gateway}"
+        )));
+    }
+    let mut via = None;
+    let mut dev = None;
+    while let Some(token) = tokens.next() {
+        match token {
+            "via" => via = tokens.next().map(str::to_string),
+            "dev" => dev = tokens.next().map(str::to_string),
+            _ => {}
+        }
+    }
+    let dev = dev.ok_or_else(|| {
+        AgentError::TunnelFailed(format!(
+            "не удалось определить интерфейс маршрута до VPN-шлюза {gateway}"
+        ))
+    })?;
+    let mut args = vec![
+        "route".to_string(),
+        "replace".to_string(),
+        format!("{gateway}/32"),
+    ];
+    if let Some(via) = via {
+        args.extend(["via".to_string(), via]);
+    }
+    args.extend([
+        "dev".to_string(),
+        dev,
+        "proto".to_string(),
+        OPENCONNECT_ROUTE_PROTOCOL.to_string(),
+        "mtu".to_string(),
+        OPENCONNECT_PATH_MTU.to_string(),
+    ]);
+    Ok(args)
+}
+
+/// Удаляет только scoped-маршруты Погребка после рестарта агента.
+pub(crate) fn clear_openconnect_gateway_routes() {
+    OPENCONNECT_ROUTE_LEASES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+    let Ok(routes) = run_cmd(
+        "ip",
+        &["route", "show", "proto", OPENCONNECT_ROUTE_PROTOCOL],
+    ) else {
+        return;
+    };
+    for destination in routes
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+    {
+        if let Err(error) = run_cmd(
+            "ip",
+            &[
+                "route",
+                "del",
+                destination,
+                "proto",
+                OPENCONNECT_ROUTE_PROTOCOL,
+            ],
+        ) {
+            tracing::warn!(%error, %destination, "не удалось удалить старый маршрут OpenConnect");
+        }
     }
 }
 
@@ -582,6 +767,47 @@ mod tests {
     #[test]
     fn veth_names_pair_for_idx() {
         assert_eq!(veth_names(7), ("p7".to_string(), "b7".to_string()));
+    }
+
+    #[test]
+    fn openconnect_route_is_scoped_to_gateway_with_mtu_1400() {
+        let gateway = Ipv4Addr::new(198, 51, 100, 20);
+        let args = openconnect_route_replace_args(
+            gateway,
+            "198.51.100.20 via 172.30.64.1 dev eth0 src 172.30.65.10 uid 0\n    cache\n",
+        )
+        .unwrap();
+        assert_eq!(
+            args,
+            [
+                "route",
+                "replace",
+                "198.51.100.20/32",
+                "via",
+                "172.30.64.1",
+                "dev",
+                "eth0",
+                "proto",
+                "103",
+                "mtu",
+                "1400",
+            ]
+        );
+        assert!(!args.iter().any(|arg| arg == "link" || arg == "1500"));
+    }
+
+    #[test]
+    fn openconnect_route_supports_direct_next_hop_and_rejects_wrong_destination() {
+        let gateway = Ipv4Addr::new(192, 0, 2, 10);
+        let direct =
+            openconnect_route_replace_args(gateway, "192.0.2.10 dev eth0 src 192.0.2.2 uid 0\n")
+                .unwrap();
+        assert!(!direct.iter().any(|arg| arg == "via"));
+        assert_eq!(direct.last().map(String::as_str), Some("1400"));
+
+        let wrong =
+            openconnect_route_replace_args(gateway, "192.0.2.11 dev eth0 src 192.0.2.2 uid 0\n");
+        assert!(wrong.is_err());
     }
 
     #[test]

@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bottle_core::frame::{decode_frame, encode_frame, FrameError};
-use bottle_core::protocol::{err, AgentReply, AgentRequest, PROTOCOL_VERSION};
+use bottle_core::protocol::{err, AgentReply, AgentRequest, BottleStatusInfo, PROTOCOL_VERSION};
 use bytes::BytesMut;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -979,13 +979,21 @@ impl ApplianceHandle {
         read_reply(&mut self.conn, REPLY_TIMEOUT).await
     }
 
-    /// Жив ли агент и все его туннели: `Status` без id должен вернуться
-    /// `Status`, а каждая зарегистрированная бутылка — остаться `up`.
-    pub async fn alive(&mut self) -> bool {
-        match self.send(AgentRequest::Status { id: None }).await {
-            Ok(AgentReply::Status { bottles }) => bottles.iter().all(|bottle| bottle.state == "up"),
-            _ => false,
+    /// Состояния туннелей, если агент ответил на контрольный запрос.
+    /// Ошибка связи/протокола не смешивается с состоянием `down` туннеля.
+    pub async fn tunnel_states(&mut self) -> Result<Vec<BottleStatusInfo>, DaemonError> {
+        match self.send(AgentRequest::Status { id: None }).await? {
+            AgentReply::Status { bottles } => Ok(bottles),
+            reply => Err(DaemonError::Appliance(format!(
+                "неожиданный ответ агента на Status: {reply:?}"
+            ))),
         }
+    }
+
+    /// Жив ли сам агент: любой корректный `Status` подтверждает доступность.
+    /// Завершившийся туннель обрабатывается отдельно и не означает смерть VM.
+    pub async fn alive(&mut self) -> bool {
+        self.tunnel_states().await.is_ok()
     }
 }
 

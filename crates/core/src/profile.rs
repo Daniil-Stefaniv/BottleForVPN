@@ -41,7 +41,7 @@ impl TunnelProtocol {
 
     /// Есть ли адаптер фактических интерактивных запросов второго фактора.
     pub fn supports_otp(self) -> bool {
-        self == Self::OpenVpn
+        matches!(self, Self::OpenVpn | Self::OpenConnect)
     }
 }
 
@@ -570,7 +570,8 @@ config = "c.conf"
         assert!(rendered.contains("otp = true"));
         assert_eq!(parse_profile(&rendered).unwrap(), profile);
         assert!(TunnelProtocol::OpenVpn.supports_otp());
-        assert!(!TunnelProtocol::OpenConnect.supports_otp());
+        assert!(TunnelProtocol::OpenConnect.supports_otp());
+        assert!(!TunnelProtocol::Openfortivpn.supports_otp());
     }
 
     #[test]

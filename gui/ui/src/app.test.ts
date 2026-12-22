@@ -788,6 +788,35 @@ describe("главное окно 0.3", () => {
     });
   });
 
+  it("во время автозапуска кнопка бутылки не отправляет команду со старым токеном", async () => {
+    const { app, backend } = await boot();
+    const api = makeGuiApi({
+      daemonConnect: vi.fn(async () => {}).mockRejectedValueOnce(new Error(DAEMON_DOWN)),
+    });
+    backend.setGuiApi(api);
+    let releaseStart: (() => void) | undefined;
+    const start = vi.fn(() => new Promise<void>((resolve) => {
+      releaseStart = resolve;
+    }));
+    app.setDaemonApi({ start, status: vi.fn(async () => ({ running: false, log_tail: "" })) });
+
+    expect(app.isDaemonDownNow()).toBe(true);
+    app.mountApp({ once: true });
+    await until(() => {
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(gridRow("office-a")?.querySelector<HTMLButtonElement>("[data-role=action]")?.disabled).toBe(true);
+    });
+
+    gridRow("office-a")?.querySelector<HTMLButtonElement>("[data-role=action]")?.click();
+    expect(api.startBottle).not.toHaveBeenCalled();
+
+    releaseStart?.();
+    await until(() => {
+      expect(app.isDaemonDownNow()).toBe(false);
+      expect(api.daemonConnect).toHaveBeenCalledTimes(2);
+    });
+  });
+
   it("демон автоматически запускается при первичном отказе подключения", async () => {
     const { app, backend } = await boot();
     const api = makeGuiApi({
@@ -803,6 +832,26 @@ describe("главное окно 0.3", () => {
       expect(api.daemonConnect).toHaveBeenCalledTimes(2);
       expect(document.querySelector("#cmd-status")?.textContent).toContain("демон работает");
     });
+  });
+
+  it("повторный запуск демона использует уже идущую операцию", async () => {
+    const { app, backend } = await boot();
+    const api = makeGuiApi();
+    backend.setGuiApi(api);
+    let releaseStart: (() => void) | undefined;
+    const start = vi.fn(() => new Promise<void>((resolve) => {
+      releaseStart = resolve;
+    }));
+    app.setDaemonApi({ start, status: vi.fn(async () => ({ running: false, log_tail: "" })) });
+
+    const first = app.onStartDaemon();
+    const second = app.onStartDaemon();
+    expect(start).toHaveBeenCalledTimes(1);
+
+    releaseStart?.();
+    await Promise.all([first, second]);
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(api.daemonConnect).toHaveBeenCalledTimes(1);
   });
 
   it("«Запустить демона»: спавн pogrebok-daemon, затем подключение и sync", async () => {

@@ -198,7 +198,12 @@ impl DaemonClient {
 
     /// Запускает фоновой цикл подписки: Subscribe → поток событий в
     /// фронтенд; разрыв → `daemon-disconnected` + backoff-реконнект.
-    pub fn spawn_event_loop(&self, app: tauri::AppHandle, token: String) {
+    /// JoinHandle позволяет после перезапуска демона заменить завершившийся цикл.
+    pub fn spawn_event_loop(
+        &self,
+        app: tauri::AppHandle,
+        token: String,
+    ) -> tokio::task::JoinHandle<()> {
         let inner = Arc::clone(&self.inner);
         let emit: Emitter = Arc::new(move |name, payload| {
             use tauri::Emitter as _;
@@ -210,7 +215,7 @@ impl DaemonClient {
             emit,
             default_backoff,
             MAX_RECONNECTS,
-        ));
+        ))
     }
 }
 

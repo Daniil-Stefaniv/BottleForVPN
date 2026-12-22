@@ -138,17 +138,17 @@ impl Bottles {
         );
     }
 
-    /// Начинает запуск. Для интерактивного OpenVPN `Up` может вернуть
-    /// промежуточный `OtpRequested`; задача и её ресурсы остаются в pending.
+    /// Начинает запуск. Для интерактивного OpenVPN/OpenConnect `Up` может
+    /// вернуть промежуточный `OtpRequested`; задача и ресурсы остаются в pending.
     pub async fn start(self: &Arc<Self>, args: UpArgs) -> AgentReply {
         if !args.otp {
             return self.up(args).await;
         }
-        if args.protocol != TunnelProtocol::OpenVpn {
+        if !args.protocol.supports_otp() {
             return error_reply(
                 err::BAD_REQUEST,
-                "интерактивный второй фактор пока поддерживается адаптером OpenVPN/Pritunl; \
-                 отключите эту опцию для выбранного протокола",
+                "интерактивный второй фактор поддерживается адаптерами OpenVPN/Pritunl \
+                 и OpenConnect/Cisco AnyConnect; отключите эту опцию для выбранного протокола",
             );
         }
         if lock(&self.inner).contains_key(&args.id) || lock(&self.otp).contains_key(&args.id) {
@@ -585,7 +585,7 @@ async fn launch_tunnel(
         | TunnelProtocol::SnxRs
         | TunnelProtocol::Ngate => {
             let spec = crate::connectors::prepare(args, &run_dir)?;
-            crate::connectors::launch(handle, spec).await?;
+            crate::connectors::launch(handle, spec, otp, cancel).await?;
         }
     }
 
@@ -910,6 +910,7 @@ fn teardown(mut handle: NetnsHandle) {
 /// ничего не делает. Ошибки отдельных шагов логируются и не прерывают очистку.
 pub fn boot_cleanup() {
     kill_pidfile_orphans();
+    crate::netns::clear_openconnect_gateway_routes();
     delete_bottle_netns();
     remove_matching_dirs(Path::new("/etc/netns"), "bottle-");
     remove_matching_dirs(Path::new(RUN_BOTTLES_ROOT), "");
@@ -1174,6 +1175,7 @@ fn dummy_handle(id: &str) -> NetnsHandle {
         tunnel_child: None,
         helper_child: None,
         bridge_tasks: tokio::task::JoinSet::new(),
+        openconnect_gateway: None,
     }
 }
 

@@ -255,21 +255,38 @@ describe("форма создания", () => {
     expect(args).toMatchObject({ protocol: "openvpn", otp: true });
   });
 
-  it("при смене OpenVPN на другой протокол флаг 2FA не отправляется включённым", async () => {
+  it("при смене OpenVPN на неподдерживаемый протокол флаг 2FA не отправляется включённым", async () => {
     const { root, api } = await boot({ id: null, state: null });
     input(root, "#e-name", "Офис Б");
     const protocol = root.querySelector<HTMLSelectElement>("#e-protocol")!;
     protocol.value = "openvpn";
     protocol.dispatchEvent(new Event("change"));
     root.querySelector<HTMLInputElement>("#e-otp")!.click();
-    protocol.value = "openconnect";
+    protocol.value = "openfortivpn";
     protocol.dispatchEvent(new Event("change"));
     expect(root.querySelector<HTMLElement>("#e-otp-row")?.hidden).toBe(true);
     input(root, "#e-config", "C:\\vpn\\office-b.conf");
     submit(root);
     await until(() => expect(api.saveBottle).toHaveBeenCalledTimes(1));
     const args = (api.saveBottle as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as SaveBottleArgsWire;
-    expect(args).toMatchObject({ protocol: "openconnect", otp: false });
+    expect(args).toMatchObject({ protocol: "openfortivpn", otp: false });
+  });
+
+  it("Cisco AnyConnect поддерживает 2FA и сохраняет режим TLS 1.2", async () => {
+    const { root, api } = await boot({ id: null, state: null });
+    input(root, "#e-name", "Велесстрой");
+    const protocol = root.querySelector<HTMLSelectElement>("#e-protocol")!;
+    protocol.value = "openconnect";
+    protocol.dispatchEvent(new Event("change"));
+    expect(root.querySelector<HTMLElement>("#e-otp-row")?.hidden).toBe(false);
+    root.querySelector<HTMLInputElement>("#e-otp")!.click();
+    input(root, "#e-cfg-gateway", "vpn.example.com");
+    input(root, "#e-cfg-open-connect-tls", "1.2");
+    submit(root);
+    await until(() => expect(api.saveBottle).toHaveBeenCalledTimes(1));
+    const args = (api.saveBottle as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as SaveBottleArgsWire;
+    expect(args).toMatchObject({ protocol: "openconnect", otp: true });
+    expect(args.config_text).toContain("pogrebokTlsMax = TLSv1.2");
   });
 
   it("чекбокс кредов доступен всем env-протоколам кроме WireGuard", async () => {

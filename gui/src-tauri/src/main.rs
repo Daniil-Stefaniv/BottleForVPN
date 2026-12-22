@@ -245,10 +245,75 @@ fn legacy_complete() -> Result<(), String> {
 // (работает без демона), старт/стоп/статистика — через DaemonClient.
 // ---------------------------------------------------------------------------
 
-/// Связь с демоном: event-цикл подписки спавнится один раз за сессию.
+/// Связь с демоном: живой event-цикл не дублируется, а завершившийся после
+/// остановки демона или смены токена заменяется при следующем подключении.
 #[derive(Default)]
 struct DaemonLink {
-    loop_spawned: std::sync::atomic::AtomicBool,
+    event_loop: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl DaemonLink {
+    fn ensure_event_loop(&self, spawn: impl FnOnce() -> tokio::task::JoinHandle<()>) {
+        let mut current = self.event_loop.lock().expect("event-цикл не отравлен");
+        if current.as_ref().is_some_and(|task| !task.is_finished()) {
+            return;
+        }
+        *current = Some(spawn());
+    }
+}
+
+#[cfg(test)]
+mod daemon_link_tests {
+    use super::DaemonLink;
+
+    #[tokio::test]
+    async fn running_event_loop_is_not_duplicated() {
+        let link = DaemonLink::default();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        link.ensure_event_loop(|| {
+            tokio::spawn(async move {
+                let _ = stop_rx.await;
+            })
+        });
+
+        let mut duplicated = false;
+        link.ensure_event_loop(|| {
+            duplicated = true;
+            tokio::spawn(async {})
+        });
+        assert!(!duplicated, "живой event-цикл нельзя дублировать");
+
+        let _ = stop_tx.send(());
+        let task = link.event_loop.lock().unwrap().take().unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn finished_event_loop_is_replaced() {
+        let link = DaemonLink::default();
+        link.ensure_event_loop(|| tokio::spawn(async {}));
+        for _ in 0..20 {
+            if link
+                .event_loop
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|task| task.is_finished())
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        let mut replaced = false;
+        link.ensure_event_loop(|| {
+            replaced = true;
+            tokio::spawn(async {})
+        });
+        assert!(replaced, "завершившийся event-цикл нужно перезапустить");
+        let task = link.event_loop.lock().unwrap().take().unwrap();
+        task.await.unwrap();
+    }
 }
 
 /// Control-запрос демону свежим соединением (демон обслуживает
@@ -321,12 +386,7 @@ async fn daemon_connect(
     let mut ctx = serde_json::Map::new();
     ctx.insert("count".to_string(), count.into());
     let _ = log.emit("profiles.synced", ctx);
-    if !link
-        .loop_spawned
-        .swap(true, std::sync::atomic::Ordering::SeqCst)
-    {
-        client.spawn_event_loop(app, token);
-    }
+    link.ensure_event_loop(|| client.spawn_event_loop(app, token));
     Ok(())
 }
 
@@ -718,7 +778,7 @@ fn build_full_profile(
                 .unwrap_or(bottle_core::profile::TunnelProtocol::WireGuard);
             if args.otp && !protocol.supports_otp() {
                 return Err(
-                    "интерактивный второй фактор пока поддерживается только OpenVPN/Pritunl"
+                    "интерактивный второй фактор поддерживается OpenVPN/Pritunl и OpenConnect/Cisco AnyConnect"
                         .to_string(),
                 );
             }
@@ -1552,22 +1612,23 @@ mod tests {
     }
 
     #[test]
-    fn build_openvpn_persists_interactive_otp_flag() {
-        let mut args = args_env();
-        args.protocol = Some(TunnelProtocol::OpenVpn);
-        args.config_path = None;
-        args.config_text = Some("client\nauth-user-pass\n".to_string());
-        args.otp = true;
+    fn build_supported_protocols_persist_interactive_otp_flag() {
+        for (protocol, config_text) in [
+            (TunnelProtocol::OpenVpn, "client\nauth-user-pass\n"),
+            (
+                TunnelProtocol::OpenConnect,
+                "server = https://vpn.example.com\n",
+            ),
+        ] {
+            let mut args = args_env();
+            args.protocol = Some(protocol);
+            args.config_path = None;
+            args.config_text = Some(config_text.to_string());
+            args.otp = true;
 
-        let full = build_full_profile(&args, None, |_| unreachable!()).unwrap();
-        assert!(matches!(
-            full.profile.vpn,
-            VpnConfig::Env {
-                protocol: TunnelProtocol::OpenVpn,
-                otp: true,
-                ..
-            }
-        ));
+            let full = build_full_profile(&args, None, |_| unreachable!()).unwrap();
+            assert!(matches!(full.profile.vpn, VpnConfig::Env { otp: true, .. }));
+        }
     }
 
     #[test]
@@ -1576,7 +1637,7 @@ mod tests {
         args.otp = true;
 
         let error = build_full_profile(&args, None, |_| unreachable!()).unwrap_err();
-        assert!(error.contains("только OpenVPN/Pritunl"), "{error}");
+        assert!(error.contains("OpenVPN/Pritunl и OpenConnect"), "{error}");
     }
 
     #[test]

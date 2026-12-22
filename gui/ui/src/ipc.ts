@@ -118,7 +118,7 @@ export interface SaveBottleArgsWire {
   kind: "env" | "host";
   is_edit: boolean;
   protocol?: TunnelProtocol;
-  /** Разрешить интерактивный второй фактор адаптера OpenVPN/Pritunl. */
+  /** Разрешить интерактивный второй фактор OpenVPN/Pritunl или OpenConnect/Cisco. */
   otp?: boolean;
   config_path?: string;
   /** Текст, созданный формой; config_path имеет приоритет. */
