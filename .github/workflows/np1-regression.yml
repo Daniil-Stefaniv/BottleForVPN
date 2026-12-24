@@ -1,0 +1,35 @@
+name: NGate veth regression
+
+on:
+  push:
+    branches: [ci/np1-veth-regression-20261224-1430]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  netns-lifecycle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install iproute2
+        run: sudo apt-get update && sudo apt-get install -y iproute2
+      - name: Verify live NGate veth survives test cleanup
+        env:
+          RUST_BACKTRACE: 1
+        run: |
+          set -o pipefail
+          sudo -E env "PATH=$PATH" cargo test -p agent --test netns_lifecycle \
+            main_and_ngate_first_slots_coexist_without_veth_deletion \
+            -- --ignored --exact --test-threads=1 --nocapture 2>&1 | tee netns-lifecycle.log
+      - name: Save test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: np1-regression-log
+          path: netns-lifecycle.log
+          if-no-files-found: error
