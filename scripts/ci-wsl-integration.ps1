@@ -126,7 +126,7 @@ function Show-ApplianceState {
         $ErrorActionPreference = 'Continue'
         $probe = & wsl.exe -d $distro --exec /bin/sh -c 'ps; echo ---; ss -ltnp; echo ---; ip -o addr; echo ---; ip route; echo ---; iptables -t nat -S' 2>&1
         if ($distro -eq $CiDistro) {
-            $probe += & wsl.exe -d $distro --exec /bin/sh -c 'ip netns exec srv wg show; echo ---; ip netns exec srv ip route' 2>&1
+            $probe += & wsl.exe -d $distro --exec /bin/sh -c 'ip netns exec srv wg show; echo ---; ip netns exec srv ip route; echo ---; cat /tmp/bfa-wgsrv.log' 2>&1
         }
         $ErrorActionPreference = 'Stop'
         Write-Host ($probe | Out-String)
@@ -243,8 +243,10 @@ cli_priv="$(wg genkey)"
 cli_pub="$(printf '%s\n' "$cli_priv" | wg pubkey)"
 
 # (6) WG-сервер в srv: wireguard-go, ListenPort 51820, addr 10.99.0.1/32,
-#     AllowedIPs клиента 10.99.0.2/32.
-ip netns exec srv wireguard-go bfa-wgsrv >/dev/null 2>&1 &
+#     AllowedIPs клиента 10.99.0.2/32. Foreground + nohup: процесс не
+#     демонизируется и переживает завершение настроечного shell WSL.
+nohup env WG_PROCESS_FOREGROUND=1 \
+    ip netns exec srv wireguard-go bfa-wgsrv >/tmp/bfa-wgsrv.log 2>&1 &
 ready=0
 waited=0
 while [ "$waited" -lt 15 ]; do
