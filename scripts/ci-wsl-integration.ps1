@@ -63,6 +63,10 @@ $GuiToken = -join ((1..64) | ForEach-Object { '{0:x}' -f (Get-Random -Max 16) })
 
 # Процесс демона (для teardown).
 $DaemonProcess = $null
+# Клиентский сеанс удерживает дистрибутив стенда запущенным. Без него WSL
+# останавливает pogrebok-ci после завершения настроечного shell, а namespace
+# и WireGuard-сервер исчезают до подключения бутылки.
+$StandKeepAlive = $null
 # Логи демона — печатаются в диагностику при провале.
 $DaemonStdout = Join-Path $DataDir 'pogrebok-daemon-stdout.log'
 $DaemonStderr = Join-Path $DataDir 'pogrebok-daemon-stderr.log'
@@ -319,8 +323,12 @@ try {
         -Arguments @('--import', $CiDistro, (Join-Path $DataDir 'vm'), $Rootfs) `
         -Description "Импорт $CiDistro из rootfs"
 
-    # (2) Стенд WG-сервера внутри VM (первый exec будит дистрибутив и
-    #     запускает boot.command — стенд сам останавливает boot-агента).
+    $StandKeepAlive = Start-Process -FilePath 'wsl.exe' `
+        -ArgumentList @('-d', $CiDistro, '--exec', '/bin/sleep', '2147483647') `
+        -PassThru -WindowStyle Hidden
+
+    # (2) Стенд WG-сервера внутри VM. Клиентский sleep выше уже разбудил
+    #     дистрибутив и boot.command; стенд сам останавливает boot-агента.
     # Стенд-скрипт — POSIX sh (bash в appliance нет). `tr -d '\r'`
     # обязателен: checkout на windows-раннере ставит CRLF, и `set -eu\r`
     # умирал «set: line 1: illegal option -».
@@ -468,6 +476,9 @@ finally {
     $ErrorActionPreference = 'Continue'
     if ($DaemonProcess -and -not $DaemonProcess.HasExited) {
         Stop-Process -Id $DaemonProcess.Id -Force -ErrorAction SilentlyContinue
+    }
+    if ($StandKeepAlive -and -not $StandKeepAlive.HasExited) {
+        Stop-Process -Id $StandKeepAlive.Id -Force -ErrorAction SilentlyContinue
     }
     & wsl.exe --unregister $CiDistro 2>&1 | Out-Null
     # Дистрибутив демона импортируется в <DataDir>\appliance-vm — тоже наш.
