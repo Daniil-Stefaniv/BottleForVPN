@@ -7,6 +7,8 @@
 
 import type {
   ApplianceUpgradeWire,
+  ApplianceInspectionWire,
+  ApplianceTarget,
   BottleEditorDataWire,
   BottleImportOutcomeWire,
   BottleListRowWire,
@@ -39,8 +41,10 @@ export interface GuiApi {
   daemonStats(): Promise<DaemonStatsWire>;
   /** Диагностика напрямую через GUI-канал, без внешнего CLI. */
   doctor(): Promise<CheckItem[]>;
-  /** Переимпорт апплаенса; остановка и восстановление бутылок — в app.ts. */
-  upgradeAppliance(force: boolean): Promise<ApplianceUpgradeWire>;
+  /** Сверка обеих appliance с rootfs текущего релиза. */
+  inspectAppliances(): Promise<ApplianceInspectionWire[]>;
+  /** Поцелевой переимпорт; остановка и восстановление бутылок — в app.ts. */
+  upgradeAppliance(force: boolean, target?: ApplianceTarget): Promise<ApplianceUpgradeWire>;
   /** Сохранить логин/пароль бутылки в БД и синхронизировать демону. */
   updateCredentials(id: string, username: string, password: string): Promise<void>;
   /** Обновить VPN- и RDP-доступ из общей формы; пустой новый пароль сохраняет прежний. */

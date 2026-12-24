@@ -97,6 +97,32 @@ powershell -File scripts/build-portable.ps1 `
 
 Если рядом с основным rootfs есть `pogrebok-ngate-rootfs.tar.gz`, portable
 копирует и его. Можно задать путь явно параметром `-NGateRootfsPath`.
-Отсутствие NGate appliance не мешает собрать portable для остальных протоколов.
-Локальная разработка использует `-NoArchive`: результат — только
-`dist/portable/Pogrebok/`, без ZIP.
+NGate rootfs обязателен: при его отсутствии сборка завершается ошибкой до
+очистки прежнего portable-каталога. Локальная разработка использует
+`-NoArchive`: результат — только `dist/portable/Pogrebok/`, без ZIP.
+
+## MSI и релизный CI
+
+MSI принимает тот же обязательный параметр `-NGateRootfsPath` и устанавливает
+оба образа в `Program Files\Pogrebok\appliance\`:
+
+```powershell
+powershell -File installer/msi/build-msi.ps1 `
+  -RootfsPath artifacts\pogrebok-rootfs.tar.gz `
+  -NGateRootfsPath artifacts\pogrebok-ngate-rootfs.tar.gz `
+  -GuiExePath gui\src-tauri\target\release\pogrebok-gui.exe
+```
+
+Проприетарные исходные `.deb` в Git не добавляются. Для релизного CI готовый
+NGate rootfs размещают на доступном раннеру HTTPS-сервере и фиксируют двумя
+переменными репозитория: `NGATE_ROOTFS_URL` и `NGATE_ROOTFS_SHA256`. При
+ручном запуске их можно передать одноимёнными входами в нижнем регистре.
+CI скачивает образ, сверяет SHA-256 и передаёт его в оба установщика. Без этих
+параметров или при несовпадении хэша релиз останавливается, а не публикует
+комплект без NGate. Версия внутри каждого rootfs и наличие исполняемых файлов
+NGate также проверяются до сборки пакетов. Права на размещение и распространение
+готового rootfs определяются лицензиями КриптоПро.
+
+Windows/WSL integration входит в зависимости релиза и не является
+информационным `continue-on-error`: сбой подключения демона к агенту блокирует
+публикацию. Install-smoke отдельно проверяет оба rootfs внутри MSI и portable.

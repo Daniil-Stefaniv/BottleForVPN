@@ -92,6 +92,7 @@ docker build -f "$ROOT_DIR/appliance/Dockerfile.ngate" -t "$IMAGE" \
 echo "==> smoke-проверка NGate образа"
 docker run --rm --platform "$PLATFORM" --entrypoint /bin/sh "$IMAGE" \
     -c '/bin/bottle-agent serve --help | grep -q -- "--control-port" \
+        && /bin/bottle-agent serve --help | grep -q -- "--network-scope" \
         && cat /etc/bottle-appliance-version \
         && test -f /etc/wsl.conf \
         && test -x /opt/cprongate/ngateconsoleclient \

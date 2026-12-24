@@ -16,6 +16,8 @@ import { dispatchBottlesChanged, setGuiApi } from "./backend";
 import { mountEditor, setEditorHost } from "./editor";
 import type {
   BottleEditorDataWire,
+  ApplianceInspectionWire,
+  ApplianceTarget,
   BottleListRowWire,
   CheckItem,
   DaemonStatsWire,
@@ -206,9 +208,27 @@ const DOCTOR_ITEMS: CheckItem[] = [
   { code: "store.profiles", status: "Ok", detail: "3 профиля в БД, битых записей нет" },
 ];
 
+let demoUpgradeMode = false;
+const demoCompatibleTargets = new Set<ApplianceTarget>();
+
+function demoInspections(): ApplianceInspectionWire[] {
+  return (["Main", "Ngate"] as ApplianceTarget[]).map((target) => {
+    const compatible = !demoUpgradeMode || demoCompatibleTargets.has(target);
+    return {
+      target,
+      status: compatible ? "Compatible" : "Outdated",
+      current_version: compatible ? "1.0.2-demo" : "1.0.0-demo",
+      required_version: "1.0.2-demo",
+      detail: null,
+    };
+  });
+}
+
 /** Подключает демо-мосты и монтирует приложение (точка входа ?demo=1). */
 export function mountDemo(down: boolean, view?: string | null): void {
   daemonAlive = !down;
+  demoUpgradeMode = view === "upgrade";
+  demoCompatibleTargets.clear();
 
   setGuiApi({
     listBottles: async () => PROFILES.map((row) => ({ ...row })),
@@ -279,7 +299,12 @@ export function mountDemo(down: boolean, view?: string | null): void {
       return { ...STATS };
     },
     doctor: async () => DOCTOR_ITEMS.map((item) => ({ ...item })),
-    upgradeAppliance: async () => ({ previous: "4", current: "5-demo" }),
+    inspectAppliances: async () => demoInspections(),
+    upgradeAppliance: async (_force, target = "Main") => {
+      await new Promise((resolve) => window.setTimeout(resolve, 1400));
+      demoCompatibleTargets.add(target);
+      return { previous: "1.0.0-demo", current: "1.0.2-demo" };
+    },
     updateCredentials: async (id) => {
       const profile = PROFILES.find((row) => row.id === id);
       if (profile === undefined) {

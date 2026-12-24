@@ -231,7 +231,15 @@ async fn run_event_loop(
 ) {
     let mut attempt = 0u32;
     loop {
-        match subscribe_once(&inner.endpoint, &token, &emit, inner.connect_window).await {
+        match subscribe_once(
+            &inner.endpoint,
+            &token,
+            &emit,
+            inner.connect_window,
+            &mut attempt,
+        )
+        .await
+        {
             Ok(()) | Err(SubError::Transport(_)) => {}
             Err(SubError::Auth(message)) => {
                 tracing::error!(%message, "подписка отклонена демоном — цикл остановлен");
@@ -272,6 +280,7 @@ async fn subscribe_once(
     token: &str,
     emit: &Emitter,
     connect_window: Duration,
+    attempt: &mut u32,
 ) -> Result<(), SubError> {
     let pipe = open(endpoint, connect_window)
         .await
@@ -289,7 +298,12 @@ async fn subscribe_once(
 
     // Первый кадр — ответ на Subscribe (Ok / AUTH-ошибка).
     match read_reply(&mut reader).await.map_err(SubError::Transport)? {
-        GuiReply::Ok => {}
+        GuiReply::Ok => {
+            // Лимит относится к последовательным НЕУДАЧНЫМ подключениям.
+            // Успешно авторизованная подписка начинает серию заново, даже
+            // если позднее демон снова разорвёт соединение.
+            *attempt = 0;
+        }
         GuiReply::Error { message } if message.starts_with(AUTH_ERR) => {
             return Err(SubError::Auth(message));
         }
@@ -681,6 +695,54 @@ mod tests {
             sample_event("b")
         );
 
+        loop_task.abort();
+    }
+
+    /// Несколько УСПЕШНЫХ подписок подряд не расходуют лимит reconnect:
+    /// он защищает от бесконечной серии неудачных подключений, а не от
+    /// штатных разрывов работающего демона.
+    #[tokio::test]
+    async fn successful_subscriptions_reset_reconnect_budget() {
+        let script = vec![
+            vec![sample_event("a")],
+            vec![sample_event("b")],
+            vec![sample_event("c")],
+        ];
+        let server = spawn_fake(script);
+        let client = DaemonClient::with_socket(server.socket.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel::<(String, Value)>();
+        let emit: Emitter = Arc::new(move |name, payload| {
+            let _ = tx.send((name.to_string(), payload));
+        });
+        let loop_task = tokio::spawn(run_event_loop(
+            Arc::clone(&client.inner),
+            TOKEN.to_string(),
+            emit,
+            |_| Duration::from_millis(1),
+            1,
+        ));
+
+        for expected in ["a", "b", "c"] {
+            loop {
+                let (name, payload) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("событие за таймаут")
+                    .expect("канал жив");
+                if name == EVT_DISCONNECTED {
+                    continue;
+                }
+                assert_eq!(name, EVT_EVENT);
+                assert_eq!(
+                    serde_json::from_value::<DaemonEvent>(payload).unwrap(),
+                    sample_event(expected)
+                );
+                break;
+            }
+        }
+        assert!(
+            !loop_task.is_finished(),
+            "третья подписка не исчерпала бюджет"
+        );
         loop_task.abort();
     }
 

@@ -36,15 +36,13 @@ use crate::otp::OtpBroker;
 
 use crate::error::AgentError;
 use crate::netns::{
-    netns_down, netns_name, netns_up, remove_netns_etc, run_cmd, run_in_ns, set_dns, set_mode,
-    NetnsHandle, Slot, SlotTable,
+    netns_down, netns_up, remove_netns_etc, run_cmd, run_in_ns, set_dns_in, set_mode, NetnsHandle,
+    NetworkScope, Slot, SlotTable,
 };
 use crate::wg::{parse_wg_config, tunnel_child_dead, tunnel_down, tunnel_up_wg};
 
 /// Корень tmpfs-каталогов бутылок: конфиги и pid-файлы.
 const RUN_BOTTLES_ROOT: &str = "/run/bottles";
-/// Подсеть всех бутылок — источник masquerade-правила.
-const BOTTLE_SUBNET: &str = "10.77.0.0/16";
 /// Внешний интерфейс аплаенса для masquerade.
 const WAN_IFACE: &str = "eth0";
 /// Ожидание завершения осиротевшего процесса после SIGTERM.
@@ -91,6 +89,8 @@ pub struct Bottles {
     inner: Mutex<HashMap<String, LiveBottle>>,
     /// Таблица занятости слотов подсетей.
     slots: Mutex<SlotTable>,
+    /// Уникальная область сетевых ресурсов этого appliance.
+    network: NetworkScope,
     /// Нужна ли отложенная очистка прошлого запуска перед первым `Up`.
     cleanup_on_first_up: bool,
     /// Отложенная очистка выполняется один раз, без гонок параллельных `Up`.
@@ -102,11 +102,17 @@ pub struct Bottles {
 }
 
 impl Bottles {
-    /// Создаёт пустой реестр без boot-очистки (тесты и обычный `serve`).
+    /// Создаёт пустой реестр основного appliance без boot-очистки.
     pub fn new() -> Self {
+        Self::new_in(NetworkScope::Main)
+    }
+
+    /// Создаёт пустой реестр в области конкретного appliance.
+    pub fn new_in(network: NetworkScope) -> Self {
         Self {
             inner: Mutex::new(HashMap::new()),
-            slots: Mutex::new(SlotTable::default()),
+            slots: Mutex::new(SlotTable::new(network)),
+            network,
             cleanup_on_first_up: false,
             cleanup_done: Mutex::new(false),
             pending_up: tokio::sync::Mutex::new(HashMap::new()),
@@ -114,12 +120,18 @@ impl Bottles {
         }
     }
 
-    /// Реестр production-режима `--boot`: очистка откладывается до первого
-    /// `Up`, чтобы не выполнять netlink/iptables на раннем старте WSL.
+    /// Реестр production-режима `--boot` основного appliance: очистка
+    /// откладывается до первого `Up`, чтобы не выполнять netlink/iptables
+    /// на раннем старте WSL.
     pub fn with_boot_cleanup() -> Self {
+        Self::with_boot_cleanup_in(NetworkScope::Main)
+    }
+
+    /// Реестр production-режима `--boot` в области конкретного appliance.
+    pub fn with_boot_cleanup_in(network: NetworkScope) -> Self {
         Self {
             cleanup_on_first_up: true,
-            ..Self::new()
+            ..Self::new_in(network)
         }
     }
 
@@ -317,7 +329,7 @@ impl Bottles {
     ) -> AgentReply {
         // Барьер идентификатора: id попадает в пути /run/netns, /etc/netns
         // и /run/bottles — "../evil" отсекается до любых обращений к системе.
-        if let Err(error) = netns_name(&args.id) {
+        if let Err(error) = self.network.netns_name(&args.id) {
             return map_agent_error(error);
         }
         if lock(&self.inner).contains_key(&args.id) {
@@ -345,7 +357,7 @@ impl Bottles {
     /// бутылку не трогаем вовсе (защита от TOCTOU «Down проигравшего
     /// рестарта убивает живую бутылку победителя», протокол v2).
     pub async fn down(&self, id: &str, instance: u64) -> AgentReply {
-        if let Err(error) = netns_name(id) {
+        if let Err(error) = self.network.netns_name(id) {
             return map_agent_error(error);
         }
         // Pending Up ещё не в inner, но владеет слотом и namespace.
@@ -414,8 +426,9 @@ impl Bottles {
     }
 
     /// Статус бутылок: одна (`Some`) или все (`None`); вывод
-    /// детерминирован (сортировка по id). Завершившийся туннель больше
-    /// не выдаётся за работающий: health-цикл демона перезапустит бутылку.
+    /// детерминирован (сортировка по id). Завершившийся туннель и потерянная
+    /// veth-пара больше не выдаются за работающую бутылку: health-цикл
+    /// демона перезапустит её вместо ложного `up` без трафика.
     pub fn status(&self, id: Option<&str>) -> Vec<BottleStatusInfo> {
         let mut bottles: Vec<BottleStatusInfo> = lock(&self.inner)
             .iter_mut()
@@ -427,10 +440,31 @@ impl Bottles {
                         .map(|status| status.is_some())
                         .unwrap_or(true)
                 });
+                let data_plane_error = if !tunnel_dead && live.handle.tunnel_child.is_some() {
+                    data_plane_alive(&live.handle).err()
+                } else {
+                    None
+                };
                 BottleStatusInfo {
                     id: bottle_id.clone(),
-                    state: if tunnel_dead { "down" } else { "up" }.to_string(),
-                    detail: tunnel_dead.then(|| "процесс туннеля завершился".to_string()),
+                    state: if tunnel_dead || data_plane_error.is_some() {
+                        "down"
+                    } else {
+                        "up"
+                    }
+                    .to_string(),
+                    detail: if tunnel_dead {
+                        Some("процесс туннеля завершился".to_string())
+                    } else {
+                        data_plane_error.map(|error| {
+                            tracing::warn!(
+                                id = %bottle_id,
+                                %error,
+                                "проверка data-plane бутылки не удалась"
+                            );
+                            format!("сбой проверки data-plane: {error}")
+                        })
+                    },
                 }
             })
             .collect();
@@ -454,14 +488,14 @@ impl Bottles {
         // netlink/iptables до инициализации сети. Первый Up происходит после
         // handshake, когда eth0 уже готов; повторные вызовы NAT идемпотентны.
         self.cleanup_before_first_up();
-        ensure_masquerade()?;
+        ensure_masquerade(self.network)?;
 
         // DNS до namespace и туннеля: bind-mount resolv.conf применяется
         // каждым `ip netns exec`, getent внутри ns должен видеть новый
         // сервер ещё на резолве endpoint.
-        if let Err(error) = set_dns(&args.id, args.dns) {
+        if let Err(error) = set_dns_in(self.network, &args.id, args.dns) {
             // set_dns мог оставить каталог /etc/netns/<ns> — убираем.
-            if let Ok(ns_name) = netns_name(&args.id) {
+            if let Ok(ns_name) = self.network.netns_name(&args.id) {
                 remove_netns_etc(&ns_name);
             }
             return Err(error);
@@ -493,7 +527,7 @@ impl Bottles {
         if *done {
             return;
         }
-        boot_cleanup();
+        boot_cleanup(self.network);
         *done = true;
     }
 
@@ -529,6 +563,31 @@ impl Default for Bottles {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Проверяет оба конца veth-пары живой бутылки. Сам процесс VPN может
+/// пережить удаление интерфейса конкурирующим агентом, поэтому `try_wait`
+/// для data-plane недостаточно. Ошибки внешней и внутренней проверок не
+/// схлопываются в bool: `ip netns exec` может не войти в namespace даже при
+/// существующем veth, и это нужно различать при восстановлении.
+fn data_plane_alive(handle: &NetnsHandle) -> Result<(), AgentError> {
+    let (peer, inner) = handle.slot.veth_names();
+    probe_data_plane(
+        || run_cmd("ip", &["link", "show", "dev", &peer]).map(|_| ()),
+        || run_cmd("ip", &netns_link_show_args(&handle.ns_name, &inner)).map(|_| ()),
+    )
+}
+
+fn netns_link_show_args<'a>(ns_name: &'a str, inner: &'a str) -> [&'a str; 8] {
+    ["netns", "exec", ns_name, "ip", "link", "show", "dev", inner]
+}
+
+fn probe_data_plane(
+    host_probe: impl FnOnce() -> Result<(), AgentError>,
+    inner_probe: impl FnOnce() -> Result<(), AgentError>,
+) -> Result<(), AgentError> {
+    host_probe()?;
+    inner_probe()
 }
 
 /// Проверяет DNS-цели пробросов ПОСЛЕ подъёма VPN: корпоративный DNS может
@@ -901,18 +960,21 @@ fn teardown(mut handle: NetnsHandle) {
 ///    рестарт агента без перезагрузки VM, поэтому перед сигналом
 ///    проверяется cmdline процесса — реюзнутый чужой pid не трогается
 ///    ([`should_kill_pid`]);
-/// 2. удаляет все namespaces `bottle-*` (с добиванием выживших процессов
-///    — живой процесс удержал бы namespace после `ip netns del`);
+/// 2. удаляет namespaces своей области (`bottle-*` у main,
+///    `ngate-bottle-*` у NGate, с добиванием выживших процессов — живой
+///    процесс удержал бы namespace после `ip netns del`);
 /// 3. удаляет `/etc/netns/bottle-*` и `/run/bottles/*`.
 ///
 /// Masquerade здесь намеренно не создаётся: он отложен до первого `Up`,
 /// когда сеть WSL уже инициализирована. Идемпотентна: на пустом состоянии
 /// ничего не делает. Ошибки отдельных шагов логируются и не прерывают очистку.
-pub fn boot_cleanup() {
+pub fn boot_cleanup(scope: NetworkScope) {
     kill_pidfile_orphans();
-    crate::netns::clear_openconnect_gateway_routes();
-    delete_bottle_netns();
-    remove_matching_dirs(Path::new("/etc/netns"), "bottle-");
+    if scope == NetworkScope::Main {
+        crate::netns::clear_openconnect_gateway_routes();
+    }
+    delete_bottle_netns(scope);
+    remove_matching_dirs(Path::new("/etc/netns"), scope.netns_prefix());
     remove_matching_dirs(Path::new(RUN_BOTTLES_ROOT), "");
 }
 
@@ -1014,12 +1076,12 @@ fn pid_alive(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
-/// Удаляет все namespaces `bottle-*` из `ip netns list`.
+/// Удаляет namespaces своей области из `ip netns list`.
 ///
 /// Перед удалением добиваются процессы внутри namespace: pid-файлы
 /// покрывают не всё (крах агента между spawn и записью файла), а живой
 /// процесс удерживает namespace живым после `ip netns del`.
-fn delete_bottle_netns() {
+fn delete_bottle_netns(scope: NetworkScope) {
     let Ok(list) = run_cmd("ip", &["netns", "list"]) else {
         tracing::warn!("ip netns list не выполнен — namespaces не очищены");
         return;
@@ -1027,7 +1089,7 @@ fn delete_bottle_netns() {
     for name in list
         .lines()
         .filter_map(|line| line.split_whitespace().next())
-        .filter(|name| name.starts_with("bottle-"))
+        .filter(|name| scope.owns_netns(name))
     {
         if let Ok(pids) = run_cmd("ip", &["netns", "pids", name]) {
             for pid in pids
@@ -1061,7 +1123,7 @@ fn remove_matching_dirs(root: &Path, prefix: &str) {
 /// если его ещё нет (эквивалент `iptables -C ... || iptables -A ...`).
 /// Без `ip_forward` WSL принимает пакеты из namespace, но не отправляет
 /// их в eth0: VPN-сервер остаётся недоступен даже при настроенном NAT.
-fn ensure_masquerade() -> Result<(), AgentError> {
+fn ensure_masquerade(scope: NetworkScope) -> Result<(), AgentError> {
     fs::write("/proc/sys/net/ipv4/ip_forward", "1\n")?;
     let check = [
         "-t",
@@ -1069,7 +1131,7 @@ fn ensure_masquerade() -> Result<(), AgentError> {
         "-C",
         "POSTROUTING",
         "-s",
-        BOTTLE_SUBNET,
+        scope.masquerade_subnet(),
         "-o",
         WAN_IFACE,
         "-j",
@@ -1084,7 +1146,7 @@ fn ensure_masquerade() -> Result<(), AgentError> {
         "-A",
         "POSTROUTING",
         "-s",
-        BOTTLE_SUBNET,
+        scope.masquerade_subnet(),
         "-o",
         WAN_IFACE,
         "-j",
@@ -1671,6 +1733,99 @@ mod tests {
     }
 
     #[test]
+    fn status_reports_missing_veth_as_down_even_with_live_tunnel() {
+        let bottles = Bottles::new();
+        let mut handle = dummy_handle("office-a");
+        #[cfg(windows)]
+        let tunnel = Command::new("cmd")
+            .args(["/d", "/c", "ping -n 30 127.0.0.1 >nul"])
+            .spawn()
+            .unwrap();
+        #[cfg(not(windows))]
+        let tunnel = Command::new("sleep").arg("30").spawn().unwrap();
+        handle.tunnel_child = Some(tunnel);
+        lock(&bottles.inner).insert(
+            "office-a".to_string(),
+            LiveBottle {
+                handle,
+                instance: 7,
+            },
+        );
+
+        let status = bottles.status(Some("office-a"));
+        let mut inner = lock(&bottles.inner);
+        let live = inner.get_mut("office-a").unwrap();
+        let tunnel = live.handle.tunnel_child.as_mut().unwrap();
+        tunnel.kill().unwrap();
+        tunnel.wait().unwrap();
+        drop(inner);
+
+        assert_eq!(status.len(), 1);
+        assert_eq!(status[0].state, "down");
+        let detail = status[0].detail.as_deref().unwrap();
+        assert!(detail.contains("сбой проверки data-plane"));
+        #[cfg(windows)]
+        assert!(
+            detail.contains("не удалось запустить ip"),
+            "на Windows внешняя проверка должна сообщить о недоступном ip: {detail}"
+        );
+        #[cfg(not(windows))]
+        assert!(
+            detail.contains("ip link show dev np1"),
+            "ошибка должна указывать на внешнюю проверку: {detail}"
+        );
+    }
+
+    #[test]
+    fn data_plane_probe_preserves_missing_host_veth_error() {
+        let host_error = AgentError::CommandFailed {
+            command: "ip link show dev np1".to_string(),
+            stderr: "Device \"np1\" does not exist.".to_string(),
+        };
+        let error = probe_data_plane(
+            || Err(host_error),
+            || panic!("внутренняя проверка не должна запускаться после сбоя host-veth"),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "команда не удалась: ip link show dev np1: Device \"np1\" does not exist."
+        );
+    }
+
+    #[test]
+    fn data_plane_probe_runs_ip_inside_namespace() {
+        assert_eq!(
+            netns_link_show_args("ngate-bottle-vtb-arena", "nb1"),
+            [
+                "netns",
+                "exec",
+                "ngate-bottle-vtb-arena",
+                "ip",
+                "link",
+                "show",
+                "dev",
+                "nb1",
+            ]
+        );
+    }
+
+    #[test]
+    fn data_plane_probe_preserves_namespace_entry_error() {
+        let inner_error = AgentError::CommandFailed {
+            command: "ip netns exec ngate-bottle-vtb-arena ip link show dev nb1".to_string(),
+            stderr: "mount --make-rshared / failed: Permission denied".to_string(),
+        };
+        let error = probe_data_plane(|| Ok(()), || Err(inner_error)).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "команда не удалась: ip netns exec ngate-bottle-vtb-arena ip link show dev nb1: mount --make-rshared / failed: Permission denied"
+        );
+    }
+
+    #[test]
     fn run_dir_layout_follows_id() {
         assert_eq!(
             bottle_run_dir("office-a"),
@@ -1683,7 +1838,7 @@ mod tests {
         // На пустом состоянии (нет /run/bottles, нет bottle-* namespaces,
         // недоступны ip/iptables) очистка завершается без паники —
         // все шаги идемпотентны, ошибки отдельных команд логируются.
-        boot_cleanup();
+        boot_cleanup(NetworkScope::Main);
     }
 
     /// Собирает cmdline как в `/proc/<pid>/cmdline`: argv через NUL.

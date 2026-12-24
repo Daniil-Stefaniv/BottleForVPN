@@ -26,6 +26,7 @@ function makeGuiApi(overrides: Partial<GuiApi> = {}): GuiApi {
       throw new Error("не нужен в тестах редактора");
     }),
     doctor: vi.fn(async () => []),
+    inspectAppliances: vi.fn(async () => []),
     upgradeAppliance: vi.fn(async () => ({ previous: null, current: "5" })),
     guiLogRecent: vi.fn(async () => []),
     logsDir: vi.fn(async () => "/tmp/pogrebok-logs"),

@@ -6,6 +6,8 @@ import { invoke } from "@tauri-apps/api/core";
 import type { GuiApi } from "./backend";
 import type {
   ApplianceUpgradeWire,
+  ApplianceInspectionWire,
+  ApplianceTarget,
   BottleEditorDataWire,
   BottleImportOutcomeWire,
   BottleListRowWire,
@@ -30,8 +32,10 @@ export function makeTauriGuiApi(): GuiApi {
     stopDaemon: () => invoke<void>("stop_daemon"),
     daemonStats: () => invoke<DaemonStatsWire>("daemon_stats"),
     doctor: () => invoke<CheckItem[]>("doctor"),
-    upgradeAppliance: (force) =>
-      invoke<ApplianceUpgradeWire>("upgrade_appliance", { force }),
+    inspectAppliances: () =>
+      invoke<ApplianceInspectionWire[]>("inspect_appliances"),
+    upgradeAppliance: (force, target: ApplianceTarget = "Main") =>
+      invoke<ApplianceUpgradeWire>("upgrade_appliance", { force, target }),
     updateCredentials: (id, username, password) =>
       invoke<void>("update_credentials", { id, username, password }),
     updateBottleCredentials: (id, args) =>

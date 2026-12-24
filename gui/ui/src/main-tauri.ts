@@ -7,7 +7,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
-import { ask, open, save } from "@tauri-apps/plugin-dialog";
+import { ask, message, open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import {
   activeBottleIds,
@@ -195,7 +195,14 @@ if (trayEnabled) {
         cancelLabel: "Отмена",
       });
       if (yes) {
-        await invoke("confirm_quit");
+        try {
+          await invoke("confirm_quit");
+        } catch (error) {
+          await message(error instanceof Error ? error.message : String(error), {
+            title: "Не удалось завершить Погребок",
+            kind: "error",
+          });
+        }
       }
     } finally {
       quitInProgress = false;

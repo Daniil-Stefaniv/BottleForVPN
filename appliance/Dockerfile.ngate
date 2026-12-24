@@ -30,4 +30,4 @@ RUN chmod 0755 /bin/bottle-agent \
     && test -x /opt/cprongate/ngateconsoleclient
 COPY appliance/overlay-ngate/etc/wsl.conf /etc/wsl.conf
 COPY appliance/overlay/etc/bottle-appliance-version /etc/bottle-appliance-version
-CMD ["/bin/bottle-agent", "serve", "--boot", "--control-port", "7778"]
+CMD ["/bin/bottle-agent", "serve", "--boot", "--control-port", "7778", "--network-scope", "ngate"]

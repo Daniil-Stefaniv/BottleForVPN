@@ -329,6 +329,19 @@ impl Drop for RealWsl {
     }
 }
 
+/// Завершает только dedicated VM Погребка при старте НОВОГО демона.
+/// Если прежний процесс был убит без `Shutdown`, его relay уже умерли,
+/// а VPN внутри WSL могли остаться. Восстанавливать их нельзя: локальных
+/// пробросов и поколений instance у нового демона нет. Другие WSL-дистрибутивы
+/// пользователя здесь не затрагиваются.
+pub async fn terminate_owned_appliances(wsl: &dyn WslRunner) {
+    for distribution in [DISTRIBUTION, NGATE_DISTRIBUTION] {
+        if let Err(error) = wsl.run(&["--terminate", distribution], None).await {
+            tracing::warn!(distribution, %error, "очистка appliance предыдущего демона не удалась");
+        }
+    }
+}
+
 /// Гарантирует, что аплаенс импортирован, токен провижен, агент
 /// отвечает: при необходимости импортирует дистрибутив из `rootfs_tar`,
 /// будит VM и устанавливает control-соединение (`Hello`/`HelloAck`).
@@ -367,13 +380,28 @@ pub async fn upgrade_appliance(
     connect_timeout: Duration,
     force: bool,
 ) -> Result<String, DaemonError> {
-    upgrade_appliance_with_port(
+    upgrade_appliance_with_policy(wsl, data_root, rootfs_tar, connect_timeout, force, force).await
+}
+
+/// Поцелевой upgrade с отдельным разрешением глобального `wsl --shutdown`.
+/// Автоматический сценарий передаёт `allow_wsl_shutdown=false` даже при
+/// повторных попытках unregister; полный сброс разрешён только из GUI.
+pub async fn upgrade_appliance_with_policy(
+    wsl: &dyn WslRunner,
+    data_root: &Path,
+    rootfs_tar: &Path,
+    connect_timeout: Duration,
+    force: bool,
+    allow_wsl_shutdown: bool,
+) -> Result<String, DaemonError> {
+    upgrade_appliance_with_port_policy(
         wsl,
         data_root,
         rootfs_tar,
         connect_timeout,
         wsl.control_port(),
         force,
+        allow_wsl_shutdown,
     )
     .await
 }
@@ -387,6 +415,28 @@ async fn upgrade_appliance_with_port(
     connect_timeout: Duration,
     port: u16,
     force: bool,
+) -> Result<String, DaemonError> {
+    upgrade_appliance_with_port_policy(
+        wsl,
+        data_root,
+        rootfs_tar,
+        connect_timeout,
+        port,
+        force,
+        force,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upgrade_appliance_with_port_policy(
+    wsl: &dyn WslRunner,
+    data_root: &Path,
+    rootfs_tar: &Path,
+    connect_timeout: Duration,
+    port: u16,
+    force: bool,
+    allow_wsl_shutdown: bool,
 ) -> Result<String, DaemonError> {
     // Полный сброс (`upgrade --force`, кнопка «Сбросить аплаенс»): гасим
     // WSL целиком — это снимает блокировки VHD работающей VM, из-за
@@ -403,7 +453,7 @@ async fn upgrade_appliance_with_port(
     // удаления локального токена — иначе при неудачном unregister демон
     // встретит старую дистрибуцию без токена и ответит «токен утерян»
     // (наблюдалось на inbox wsl.exe, 0.2.4).
-    unregister_appliance(wsl).await?;
+    unregister_appliance(wsl, allow_wsl_shutdown).await?;
     match fs::remove_file(crate::paths::appliance_token_path(data_root)) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -419,9 +469,12 @@ async fn upgrade_appliance_with_port(
 /// с паузой, VM отпускает VHD не мгновенно; третья — после полного
 /// `wsl --shutdown` (снимает блокировки VHD на inbox wsl.exe). Ошибка —
 /// с ручной инструкцией; вызывающий при этом НЕ удаляет локальный токен.
-async fn unregister_appliance(wsl: &dyn WslRunner) -> Result<(), DaemonError> {
+async fn unregister_appliance(
+    wsl: &dyn WslRunner,
+    allow_wsl_shutdown: bool,
+) -> Result<(), DaemonError> {
     for attempt in 0..3 {
-        if attempt == 2 {
+        if attempt == 2 && allow_wsl_shutdown {
             if let Err(error) = wsl.run(&["--shutdown"], None).await {
                 tracing::warn!(%error, "wsl --shutdown не удался — продолжаю");
             }
@@ -1050,7 +1103,7 @@ fn is_installed(listing: &str) -> bool {
 
 /// Вариант для выделенного appliance: `pogrebok` и `pogrebok-ngate`
 /// не должны считаться взаимозаменяемыми в общем листинге WSL.
-fn is_distribution_installed(listing: &str, distribution: &str) -> bool {
+pub(crate) fn is_distribution_installed(listing: &str, distribution: &str) -> bool {
     listing.lines().any(|line| {
         line.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}') == distribution
     })
@@ -1242,6 +1295,24 @@ mod tests {
             self.keepalives.lock().unwrap().push(distribution);
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn startup_cleanup_terminates_only_owned_distributions() {
+        let wsl = FakeWsl::new(true);
+
+        terminate_owned_appliances(&wsl).await;
+
+        let calls = wsl.calls();
+        let args: Vec<Vec<&str>> = calls.iter().map(Call::args).collect();
+        assert_eq!(
+            args,
+            vec![
+                vec!["--terminate", DISTRIBUTION],
+                vec!["--terminate", NGATE_DISTRIBUTION],
+            ]
+        );
+        assert!(args.iter().flatten().all(|arg| *arg != "--shutdown"));
     }
 
     /// Сценарий фейк-агента после получения Hello.
@@ -1792,21 +1863,27 @@ mod tests {
         );
     }
 
-    /// Дистрибуция пережила все три попытки unregister: upgrade отвечает
-    /// понятной ошибкой с ручной инструкцией и НЕ удаляет локальный токен
-    /// (0.2.4 удалял — дистрибутив оставалась без токена, «токен утерян»).
+    /// Автоматический upgrade при застрявшей дистрибуции не гасит чужие
+    /// WSL-дистрибутивы и сохраняет локальный токен для восстановления.
     #[tokio::test]
-    async fn upgrade_with_stuck_distribution_fails_keeping_local_token() {
+    async fn automatic_upgrade_with_stuck_distribution_never_shuts_down_wsl() {
         let (_tmp, root, rootfs) = test_data();
         std::fs::write(crate::paths::appliance_token_path(&root), "old-token\n").unwrap();
         let wsl = FakeWsl::new(true);
         wsl.unregister_failures
             .store(3, std::sync::atomic::Ordering::SeqCst);
 
-        let error =
-            upgrade_appliance_with_port(&wsl, &root, &rootfs, Duration::from_secs(5), 1, false)
-                .await
-                .expect_err("застрявшая дистрибуция — ошибка");
+        let error = upgrade_appliance_with_port_policy(
+            &wsl,
+            &root,
+            &rootfs,
+            Duration::from_secs(5),
+            1,
+            false,
+            false,
+        )
+        .await
+        .expect_err("застрявшая дистрибуция — ошибка");
 
         assert!(
             error.to_string().contains("wsl --unregister"),
@@ -1820,6 +1897,10 @@ mod tests {
             "локальный токен не удалён при неудачном unregister"
         );
         let calls = wsl.calls();
+        assert!(
+            calls.iter().all(|call| call.args()[0] != "--shutdown"),
+            "автоматическое обновление не останавливает WSL целиком: {calls:?}"
+        );
         assert!(
             !calls.iter().any(|c| c.args()[0] == "--import"),
             "импорт не начинается, пока старая дистрибуция жива: {calls:?}"

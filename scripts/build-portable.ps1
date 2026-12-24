@@ -2,12 +2,14 @@
 #
 # Формирует dist/portable/Pogrebok/: pogrebok-gui.exe, pogrebok.exe,
 # pogrebok-daemon.exe, pogrebok-svc.exe (для --install по желанию
-# админа), appliance/pogrebok-rootfs.tar.gz и INSTALL.txt; упаковывает в
+# админа), оба appliance/pogrebok*-rootfs.tar.gz и INSTALL.txt; упаковывает в
 # artifacts/Pogrebok-portable-<version>-win-x64.zip + SHA256.
 #
 # Параметры:
 #   -RootfsPath  путь к собранному pogrebok-rootfs.tar.gz
 #                (артефакт джобы appliance-build; обязателен)
+#   -NGateRootfsPath  путь к обязательному rootfs NGate; по умолчанию
+#                     ищется рядом с основным rootfs
 #   -OutDir      каталог для артефактов (по умолчанию artifacts)
 #
 # Версия читается из [workspace.package].version через cargo metadata —
@@ -21,14 +23,17 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$GuiExePath,
 
-    # Необязательный отдельный rootfs NGate из официальных пакетов КриптоПро.
-    # По умолчанию ищется рядом с основным rootfs; его отсутствие не ломает
-    # portable для остальных протоколов.
+    # Обязательный отдельный rootfs NGate из официальных пакетов КриптоПро.
+    # По умолчанию ищется рядом с основным rootfs.
     [string]$NGateRootfsPath = "",
 
     [string]$OutDir = "artifacts",
 
-    # Локальная разработка: оставить только dist/portable/Pogrebok без ZIP.
+    # Каталог раскладки; отдельный путь позволяет проверять сборку, не
+    # останавливая GUI и демон из основного portable.
+    [string]$LayoutDir = "dist/portable/Pogrebok",
+
+    # Локальная разработка: оставить только раскладку LayoutDir без ZIP.
     [switch]$NoArchive
 )
 
@@ -40,6 +45,19 @@ if (-not (Test-Path $RootfsPath)) {
 if (-not (Test-Path $GuiExePath)) {
     throw "pogrebok-gui.exe не найден: $GuiExePath (артефакт gui-build обязателен)"
 }
+
+# Проверяем оба rootfs ДО сборки и очистки прежнего portable: неполный
+# комплект не должен ни публиковаться, ни заменять рабочую локальную папку.
+if ([string]::IsNullOrWhiteSpace($NGateRootfsPath)) {
+    # Resolve-Path нужен для CI: при RootfsPath="pogrebok-rootfs.tar.gz"
+    # Split-Path -Parent возвращает пустую строку, запрещённую для Join-Path.
+    $rootfsFullPath = (Resolve-Path -LiteralPath $RootfsPath).Path
+    $NGateRootfsPath = Join-Path (Split-Path -Parent $rootfsFullPath) "pogrebok-ngate-rootfs.tar.gz"
+}
+if (-not (Test-Path $NGateRootfsPath -PathType Leaf)) {
+    throw "NGate rootfs не найден: $NGateRootfsPath. Полный portable обязан включать pogrebok-ngate-rootfs.tar.gz"
+}
+$NGateRootfsPath = (Resolve-Path -LiteralPath $NGateRootfsPath).Path
 
 # Версия workspace из cargo metadata.
 $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
@@ -54,7 +72,7 @@ cargo build --release -p daemon -p cli -p svc
 if ($LASTEXITCODE -ne 0) { throw "cargo build --release не удался" }
 
 # Раскладка portable.
-$layout = "dist/portable/Pogrebok"
+$layout = $LayoutDir
 if (Test-Path $layout) {
     # Папка может быть текущим каталогом другого процесса: Windows запрещает
     # удалить сам корень, но позволяет безопасно заменить всё его содержимое.
@@ -66,21 +84,9 @@ Copy-Item "target/release/pogrebok.exe"        $layout
 Copy-Item "target/release/pogrebok-daemon.exe" $layout
 Copy-Item "target/release/pogrebok-svc.exe"    $layout
 Copy-Item $RootfsPath "$layout/appliance/pogrebok-rootfs.tar.gz"
+Copy-Item $NGateRootfsPath "$layout/appliance/pogrebok-ngate-rootfs.tar.gz"
 Copy-Item $GuiExePath "$layout/pogrebok-gui.exe"
-
-if ([string]::IsNullOrWhiteSpace($NGateRootfsPath)) {
-    # Resolve-Path нужен для CI: при RootfsPath="pogrebok-rootfs.tar.gz"
-    # Split-Path -Parent возвращает пустую строку, запрещённую для Join-Path.
-    $rootfsFullPath = (Resolve-Path -LiteralPath $RootfsPath).Path
-    $NGateRootfsPath = Join-Path (Split-Path -Parent $rootfsFullPath) "pogrebok-ngate-rootfs.tar.gz"
-}
-$ngateIncluded = Test-Path $NGateRootfsPath -PathType Leaf
-if ($ngateIncluded) {
-    Copy-Item $NGateRootfsPath "$layout/appliance/pogrebok-ngate-rootfs.tar.gz"
-    Write-Host "NGate appliance включён: $NGateRootfsPath"
-} else {
-    Write-Host "NGate appliance не найден; основной portable собирается без него"
-}
+Write-Host "NGate appliance включён: $NGateRootfsPath"
 
 # INSTALL.txt: русский, portable = env-only (спека §11).
 @(
@@ -100,11 +106,7 @@ if ($ngateIncluded) {
     ""
     "Ограничения portable:"
     "  - Env: WireGuard, OpenVPN, OpenConnect, openfortivpn и snx-rs в WSL."
-    $(if ($ngateIncluded) {
-        "  - NGate: отдельный appliance/pogrebok-ngate-rootfs.tar.gz включён."
-    } else {
-        "  - NGate не включён: нужен appliance из ваших официальных пакетов КриптоПро."
-    })
+    "  - NGate: отдельный appliance/pogrebok-ngate-rootfs.tar.gz включён."
     "  - Host-бутылки — legacy: создание скрыто, существующие профили доступны."
     "    Для них нужна служба маршрутов: pogrebok-svc.exe --install (от администратора)."
     ""

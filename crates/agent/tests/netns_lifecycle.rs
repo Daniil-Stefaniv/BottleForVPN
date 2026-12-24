@@ -18,7 +18,7 @@ use std::process::{Command, Output};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use agent::netns::{netns_down, netns_up, set_dns, SlotTable};
+use agent::netns::{netns_down, netns_up, set_dns, NetworkScope, Slot, SlotTable};
 
 /// Идентификатор тестовой бутылки.
 const ID: &str = "t-a";
@@ -44,7 +44,7 @@ const RETRY_DELAY: Duration = Duration::from_millis(100);
 async fn netns_up_down_lifecycle() {
     assert_root();
     // Relay внутри ns — собранный bottle-agent, а не тестовый бинарник.
-    std::env::set_var("BOTTLE_AGENT_RELAY_EXE", env!("CARGO_BIN_EXE_bottle-agent"));
+    install_relay_exe();
     cleanup_leftovers();
 
     let mut slots = SlotTable::default();
@@ -76,8 +76,8 @@ async fn netns_up_down_lifecycle() {
     netns_down(handle).expect("netns_down");
     let list = ip_output(&["netns", "list"]);
     assert!(
-        !list.contains("bottle-"),
-        "ip netns list всё ещё содержит bottle-*: {list}"
+        !list.contains(NS_NAME),
+        "ip netns list всё ещё содержит {NS_NAME}: {list}"
     );
     assert!(
         !Path::new(&format!("/etc/netns/{NS_NAME}")).exists(),
@@ -92,6 +92,59 @@ async fn netns_up_down_lifecycle() {
     negotiate_socks5_with_retry(SOCKS5_PORT);
     netns_down(handle).expect("повторный netns_down");
     wait_veth_gone(slot.idx);
+}
+
+/// Два независимых агента могут выдать первый слот одновременно: их ресурсы
+/// не пересекаются. Повторное создание занятого main-veth обязано завершиться
+/// ошибкой без удаления интерфейса живой бутылки.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "нужны root и iproute2 (запускается CI-джобой agent-integration)"]
+async fn main_and_ngate_first_slots_coexist_without_veth_deletion() {
+    assert_root();
+    install_relay_exe();
+    cleanup_scope_leftovers();
+
+    let main_slot = Slot::new_in(NetworkScope::Main, 1);
+    let ngate_slot = Slot::new_in(NetworkScope::Ngate, 1);
+    let main = netns_up(&main_slot, "t-main", &[], 49201)
+        .await
+        .expect("main netns_up");
+    let ngate = netns_up(&ngate_slot, "t-ngate", &[], 49202)
+        .await
+        .expect("NGate netns_up при живом main");
+
+    negotiate_socks5_with_retry(49201);
+    negotiate_socks5_with_retry(49202);
+    let main_veth = ip_output(&["-details", "link", "show", "dev", "p1"]);
+    assert!(
+        main_veth.contains("link-netns bottle-t-main"),
+        "main veth потерян после NGate up: {main_veth}"
+    );
+
+    let conflict = netns_up(&main_slot, "t-conflict", &[], 49203).await;
+    assert!(
+        conflict.is_err(),
+        "дубликат присоединённого p1 не должен подниматься"
+    );
+    let main_veth_after_conflict = ip_output(&["-details", "link", "show", "dev", "p1"]);
+    assert!(
+        main_veth_after_conflict.contains("link-netns bottle-t-main"),
+        "конфликт удалил чужой живой veth: {main_veth_after_conflict}"
+    );
+    negotiate_socks5_with_retry(49201);
+
+    netns_down(ngate).expect("NGate netns_down");
+    negotiate_socks5_with_retry(49201);
+    netns_down(main).expect("main netns_down");
+}
+
+/// Выбирает relay для нативного или кросс-компилированного запуска.
+/// Во втором случае CARGO_BIN_EXE содержит Windows-путь, поэтому Linux-путь
+/// можно передать явно через BOTTLE_AGENT_TEST_EXE.
+fn install_relay_exe() {
+    let exe = std::env::var("BOTTLE_AGENT_TEST_EXE")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_bottle-agent").to_string());
+    std::env::set_var("BOTTLE_AGENT_RELAY_EXE", exe);
 }
 
 /// Паникует с внятным сообщением, если тест запущен не под root.
@@ -113,6 +166,17 @@ fn cleanup_leftovers() {
     let _ = Command::new("ip").args(["netns", "del", NS_NAME]).status();
     let _ = std::fs::remove_dir_all(format!("/etc/netns/{NS_NAME}"));
     remove_stale_veths();
+}
+
+/// Убирает только ресурсы теста изоляции двух appliance.
+fn cleanup_scope_leftovers() {
+    for name in ["bottle-t-main", "ngate-bottle-t-ngate", "bottle-t-conflict"] {
+        let _ = Command::new("ip").args(["netns", "del", name]).status();
+        let _ = std::fs::remove_dir_all(format!("/etc/netns/{name}"));
+    }
+    for name in ["p1", "np1"] {
+        let _ = Command::new("ip").args(["link", "del", name]).status();
+    }
 }
 
 /// Сносит хостовые veth первых слотов, оставшиеся от аварийно

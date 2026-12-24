@@ -52,6 +52,12 @@ foreach ($table in "Binary", "CustomAction", "AppSearch", "RegLocator", "Install
 $binary = Get-MsiRows -Database $database -Query 'SELECT `Name` FROM `Binary`' -Fields "Name"
 Assert-True ($binary.Name -contains "WebView2Bootstrapper") "В MSI отсутствует встроенный WebView2 Bootstrapper"
 
+$files = Get-MsiRows -Database $database -Query 'SELECT `FileName` FROM `File`' -Fields "FileName"
+$installedNames = @($files.FileName | ForEach-Object { ($_ -split '\|')[-1] })
+foreach ($rootfsName in "pogrebok-rootfs.tar.gz", "pogrebok-ngate-rootfs.tar.gz") {
+    Assert-True ($installedNames -contains $rootfsName) "В MSI отсутствует обязательный файл $rootfsName"
+}
+
 $actions = Get-MsiRows -Database $database -Query 'SELECT `Action`, `Type`, `Source`, `Target` FROM `CustomAction`' -Fields ("Action", "Type", "Source", "Target")
 $webViewAction = @($actions | Where-Object { $_.Action -eq "InstallWebView2" })
 Assert-True ($webViewAction.Count -eq 1) "CustomAction InstallWebView2 отсутствует или продублирован"
@@ -89,4 +95,4 @@ foreach ($row in $sequence) { $sequenceByAction[$row.Action] = [int]$row.Sequenc
 Assert-True ($sequenceByAction["EnableWsl"] -gt $webViewSequence[0].Sequence) "WSL должен настраиваться после WebView2"
 Assert-True ($sequenceByAction["InstallSvc"] -gt $sequenceByAction["EnableWsl"]) "Служба должна ставиться после настройки зависимостей"
 
-Write-Host "MSI prerequisites: встроенный WebView2, условия поиска и порядок установки — OK"
+Write-Host "MSI prerequisites: оба rootfs, встроенный WebView2, условия поиска и порядок установки — OK"

@@ -6,7 +6,14 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { GuiApi } from "./backend";
-import type { BottleEditorDataWire, BottleListRowWire, DaemonStatsWire } from "./ipc";
+import type {
+  ApplianceInspectionWire,
+  ApplianceTarget,
+  ApplianceUpdateStatus,
+  BottleEditorDataWire,
+  BottleListRowWire,
+  DaemonStatsWire,
+} from "./ipc";
 
 const ROWS: BottleListRowWire[] = [
   {
@@ -38,6 +45,34 @@ const STATS: DaemonStatsWire = {
 };
 
 const DAEMON_DOWN = "не удалось подключиться к демону — запущен ли pogrebok-daemon?";
+
+function applianceInspection(
+  target: ApplianceTarget,
+  status: ApplianceUpdateStatus,
+  detail: string | null = null,
+): ApplianceInspectionWire {
+  return {
+    target,
+    status,
+    current_version: status === "NotInstalled" || status === "Incompatible" ? null : "1.0.0",
+    required_version: status === "NotInstalled" ? null : "1.0.1",
+    detail,
+  };
+}
+
+function compatibleAppliances(): ApplianceInspectionWire[] {
+  return [
+    applianceInspection("Main", "Compatible"),
+    applianceInspection("Ngate", "Compatible"),
+  ];
+}
+
+function outdatedMain(): ApplianceInspectionWire[] {
+  return [
+    applianceInspection("Main", "Incompatible"),
+    applianceInspection("Ngate", "Compatible"),
+  ];
+}
 
 const HTML = `
 <main id="app">
@@ -129,6 +164,17 @@ const HTML = `
       <button type="button" id="otp-cancel">Отменить подключение</button>
     </form>
   </dialog>
+  <dialog id="appliance-progress-dialog" aria-labelledby="appliance-progress-title">
+    <h2 id="appliance-progress-title">Обновление апплайенсов</h2>
+    <p id="appliance-progress-stage"></p>
+    <strong id="appliance-progress-value">0%</strong>
+    <progress id="appliance-progress-bar" max="100" value="0"></progress>
+    <ol id="appliance-progress-targets"></ol>
+    <p id="appliance-progress-note"></p>
+    <p id="appliance-progress-error" hidden></p>
+    <button id="appliance-progress-retry" type="button" hidden>Повторить</button>
+    <button id="appliance-progress-close" type="button" hidden>Закрыть</button>
+  </dialog>
 </main>`;
 
 function editorData(id: string): BottleEditorDataWire {
@@ -163,6 +209,10 @@ function makeGuiApi(overrides: Partial<GuiApi> = {}): GuiApi {
     stopDaemon: vi.fn(async () => {}),
     daemonStats: vi.fn(async () => ({ ...STATS })),
     doctor: vi.fn(async () => []),
+    inspectAppliances: vi.fn(async () => [
+      applianceInspection("Main", "Compatible"),
+      applianceInspection("Ngate", "NotInstalled"),
+    ]),
     upgradeAppliance: vi.fn(async () => ({ previous: "4", current: "5" })),
     guiLogRecent: vi.fn(async () => []),
     logsDir: vi.fn(async () => "/tmp/pogrebok-logs"),
@@ -425,15 +475,71 @@ describe("главное окно 0.3", () => {
 
   it("совместимый апплаенс не переустанавливается при запуске GUI", async () => {
     const { app, backend } = await boot();
+    const showModal = vi.spyOn(HTMLDialogElement.prototype, "showModal");
     const api = makeGuiApi();
     backend.setGuiApi(api);
     app.mountApp({ once: true });
 
     await until(() => {
-      expect(api.doctor).toHaveBeenCalledTimes(1);
+      expect(api.inspectAppliances).toHaveBeenCalledTimes(1);
     });
     expect(api.upgradeAppliance).not.toHaveBeenCalled();
     expect(api.stopBottle).not.toHaveBeenCalled();
+    expect(showModal).not.toHaveBeenCalled();
+    expect(document.querySelector<HTMLDialogElement>("#appliance-progress-dialog")?.open).toBe(false);
+  });
+
+  it("фоновая ошибка проверки appliance показывает toast без модального окна", async () => {
+    const { app, backend } = await boot();
+    const showModal = vi.spyOn(HTMLDialogElement.prototype, "showModal");
+    const api = makeGuiApi({
+      inspectAppliances: vi.fn(async () => {
+        throw new Error("проверка версии недоступна");
+      }),
+    });
+    backend.setGuiApi(api);
+    app.mountApp({ once: true });
+
+    await until(() => {
+      expect(document.querySelector("#toast")?.textContent).toContain("проверка версии недоступна");
+    });
+    expect(showModal).not.toHaveBeenCalled();
+  });
+
+  it("фоновый ProbeFailed показывает toast без модального окна", async () => {
+    const { app, backend } = await boot();
+    const showModal = vi.spyOn(HTMLDialogElement.prototype, "showModal");
+    const api = makeGuiApi({
+      inspectAppliances: vi.fn(async () => [
+        applianceInspection("Main", "ProbeFailed", "агент не отвечает"),
+        applianceInspection("Ngate", "Compatible"),
+      ]),
+    });
+    backend.setGuiApi(api);
+    app.mountApp({ once: true });
+
+    await until(() => {
+      expect(document.querySelector("#toast")?.textContent).toContain("агент не отвечает");
+    });
+    expect(showModal).not.toHaveBeenCalled();
+  });
+
+  it("ручная проверка актуальных appliance показывает прогресс и сообщает о no-op", async () => {
+    const { app, backend } = await boot();
+    const showModal = vi.spyOn(HTMLDialogElement.prototype, "showModal");
+    const api = makeGuiApi({ inspectAppliances: vi.fn(async () => compatibleAppliances()) });
+    backend.setGuiApi(api);
+    app.mountApp({ once: true });
+    await until(() => expect(api.inspectAppliances).toHaveBeenCalledTimes(1));
+    expect(showModal).not.toHaveBeenCalled();
+
+    document.querySelector<HTMLButtonElement>("#appliance-upgrade")?.click();
+    await until(() => {
+      expect(document.querySelector("#toast")?.textContent).toContain("Оба апплайенса актуальны");
+    });
+    expect(api.inspectAppliances).toHaveBeenCalledTimes(2);
+    expect(showModal).toHaveBeenCalledTimes(1);
+    expect(document.querySelector<HTMLDialogElement>("#appliance-progress-dialog")?.open).toBe(false);
   });
 
   it("несовместимость при подключении: активная бутылка останавливается, апплаенс обновляется, бутылка восстанавливается", async () => {
@@ -452,18 +558,14 @@ describe("главное окно 0.3", () => {
           },
         });
       }),
-      doctor: vi.fn()
-        .mockResolvedValueOnce([{
-          code: "appliance",
-          status: "Fail" as const,
-          detail: "Апплайенс несовместим — выполните обновление",
-        }])
-        .mockResolvedValueOnce([]),
+      inspectAppliances: vi.fn()
+        .mockResolvedValueOnce(outdatedMain())
+        .mockResolvedValue(compatibleAppliances()),
       stopBottle: vi.fn(async (id: string) => {
         events.push(`stop:${id}`);
       }),
-      upgradeAppliance: vi.fn(async (force: boolean) => {
-        events.push(`upgrade:${force}`);
+      upgradeAppliance: vi.fn(async (force: boolean, target?: ApplianceTarget) => {
+        events.push(`upgrade:${force}:${target}`);
         return { previous: "4", current: "5" };
       }),
       startBottle: vi.fn(async (id: string) => {
@@ -476,12 +578,16 @@ describe("главное окно 0.3", () => {
     await until(() => {
       expect(api.startBottle).toHaveBeenCalledWith("office-a");
     });
-    expect(api.upgradeAppliance).toHaveBeenCalledWith(false);
+    expect(api.upgradeAppliance).toHaveBeenCalledWith(false, "Main");
     expect(events).toEqual([
       "stop:office-a",
-      "upgrade:false",
+      "upgrade:false:Main",
       "start:office-a",
     ]);
+    await until(() => {
+      expect(document.querySelector("#appliance-progress-value")?.textContent).toBe("100%");
+      expect(document.querySelector('[data-target="Main"]')?.getAttribute("data-state")).toBe("done");
+    });
   });
 
   it("несовместимость при ручном старте: обновление без force, восстановление активных и повтор исходного старта", async () => {
@@ -498,17 +604,22 @@ describe("главное окно 0.3", () => {
           }
         }
       }),
+      inspectAppliances: vi.fn()
+        .mockResolvedValueOnce(compatibleAppliances())
+        .mockResolvedValueOnce(outdatedMain())
+        .mockResolvedValue(compatibleAppliances()),
       stopBottle: vi.fn(async (id: string) => {
         events.push(`stop:${id}`);
       }),
-      upgradeAppliance: vi.fn(async (force: boolean) => {
-        events.push(`upgrade:${force}`);
+      upgradeAppliance: vi.fn(async (force: boolean, target?: ApplianceTarget) => {
+        events.push(`upgrade:${force}:${target}`);
         return { previous: "4", current: "5" };
       }),
     });
     backend.setGuiApi(api);
     app.mountApp({ once: true });
     await until(() => expect(gridIds()).toHaveLength(2));
+    await until(() => expect(api.inspectAppliances).toHaveBeenCalledTimes(1));
     app.handleDaemonEvent({
       StateChanged: {
         id: "office-a",
@@ -524,7 +635,7 @@ describe("главное окно 0.3", () => {
     expect(events).toEqual([
       "start:office-b",
       "stop:office-a",
-      "upgrade:false",
+      "upgrade:false:Main",
       "start:office-a",
       "start:office-b",
     ]);
@@ -545,11 +656,7 @@ describe("главное окно 0.3", () => {
           },
         });
       }),
-      doctor: vi.fn(async () => [{
-        code: "appliance",
-        status: "Fail" as const,
-        detail: "Апплайенс несовместим",
-      }]),
+      inspectAppliances: vi.fn(async () => outdatedMain()),
       stopBottle: vi.fn(async () => {
         throw new Error("слушатель не освобождён");
       }),
@@ -569,23 +676,128 @@ describe("главное окно 0.3", () => {
   it("повторная несовместимость после обновления даёт ошибку без бесконечного цикла", async () => {
     const { app, backend } = await boot();
     const api = makeGuiApi({
-      doctor: vi.fn(async () => [{
-        code: "appliance",
-        status: "Fail" as const,
-        detail: "Апплайенс несовместим",
-      }]),
+      inspectAppliances: vi.fn(async () => outdatedMain()),
     });
     backend.setGuiApi(api);
     app.mountApp({ once: true });
 
     await until(() => {
       expect(document.querySelector("#toast")?.textContent).toContain(
-        "после обновления апплаенс всё ещё несовместим",
+        "после обновления основной апплайенс всё ещё несовместим",
       );
     });
     expect(api.upgradeAppliance).toHaveBeenCalledTimes(1);
-    expect(api.upgradeAppliance).toHaveBeenCalledWith(false);
+    expect(api.upgradeAppliance).toHaveBeenCalledWith(false, "Main");
     expect(api.startBottle).not.toHaveBeenCalled();
+  });
+
+  it("обновляется только NGate: основная бутылка продолжает работать", async () => {
+    const { app, backend } = await boot();
+    const rows: BottleListRowWire[] = [
+      ...ROWS,
+      {
+        id: "arena",
+        name: "ВТБ Арена",
+        kind: "env",
+        protocol: "ngate",
+        has_credentials: true,
+      },
+    ];
+    const api = makeGuiApi({
+      listBottles: vi.fn(async () => rows.map((row) => ({ ...row }))),
+      daemonConnect: vi.fn(async () => {
+        for (const id of ["office-a", "arena"]) {
+          app.handleDaemonEvent({
+            StateChanged: { id, state: "up", detail: null, socks5: null, forwards: [] },
+          });
+        }
+      }),
+      inspectAppliances: vi.fn()
+        .mockResolvedValueOnce([
+          applianceInspection("Main", "Compatible"),
+          applianceInspection("Ngate", "Outdated"),
+        ])
+        .mockResolvedValue(compatibleAppliances()),
+    });
+    backend.setGuiApi(api);
+    app.mountApp({ once: true });
+
+    await until(() => expect(api.startBottle).toHaveBeenCalledWith("arena"));
+    expect(api.stopBottle).toHaveBeenCalledTimes(1);
+    expect(api.stopBottle).toHaveBeenCalledWith("arena");
+    expect(api.startBottle).toHaveBeenCalledTimes(1);
+    expect(api.upgradeAppliance).toHaveBeenCalledWith(false, "Ngate");
+    expect(api.upgradeAppliance).not.toHaveBeenCalledWith(false, "Main");
+    expect(document.querySelector('[data-target="Ngate"]')?.getAttribute("data-state")).toBe("done");
+  });
+
+  it("OTP-бутылка после обновления остаётся остановленной до ручного запуска", async () => {
+    const { app, backend } = await boot();
+    const rows = ROWS.map((row) => row.id === "office-b" ? { ...row, otp: true } : { ...row });
+    const api = makeGuiApi({
+      listBottles: vi.fn(async () => rows),
+      daemonConnect: vi.fn(async () => {
+        app.handleDaemonEvent({
+          StateChanged: {
+            id: "office-b",
+            state: "up",
+            detail: null,
+            socks5: 55124,
+            forwards: [],
+          },
+        });
+      }),
+      inspectAppliances: vi.fn()
+        .mockResolvedValueOnce(outdatedMain())
+        .mockResolvedValue(compatibleAppliances()),
+    });
+    backend.setGuiApi(api);
+    app.mountApp({ once: true });
+
+    await until(() => {
+      expect(document.querySelector('[data-target="Main"]')?.getAttribute("data-state")).toBe("manual");
+    });
+    expect(api.stopBottle).toHaveBeenCalledWith("office-b");
+    expect(api.upgradeAppliance).toHaveBeenCalledWith(false, "Main");
+    expect(api.startBottle).not.toHaveBeenCalled();
+    expect(document.querySelector("#toast")?.textContent).toContain("Запустите вручную бутылок: 1");
+  });
+
+  it("ошибка NGate не откатывает обновлённый Main и предлагает повторить проверку", async () => {
+    const { app, backend } = await boot();
+    const api = makeGuiApi({
+      inspectAppliances: vi.fn()
+        .mockResolvedValueOnce([
+          applianceInspection("Main", "Outdated"),
+          applianceInspection("Ngate", "Outdated"),
+        ])
+        .mockResolvedValue(compatibleAppliances()),
+      upgradeAppliance: vi.fn(async (_force: boolean, target?: ApplianceTarget) => {
+        if (target === "Ngate") {
+          throw new Error("не удалось импортировать rootfs NGate");
+        }
+        return { previous: "1.0.0", current: "1.0.1" };
+      }),
+    });
+    backend.setGuiApi(api);
+    app.mountApp({ once: true });
+
+    await until(() => {
+      expect(document.querySelector<HTMLElement>("#appliance-progress-error")?.hidden).toBe(false);
+    });
+    expect(api.upgradeAppliance).toHaveBeenCalledTimes(2);
+    expect(api.upgradeAppliance).toHaveBeenNthCalledWith(1, false, "Main");
+    expect(api.upgradeAppliance).toHaveBeenNthCalledWith(2, false, "Ngate");
+    expect(document.querySelector('[data-target="Main"]')?.getAttribute("data-state")).toBe("done");
+    expect(document.querySelector('[data-target="Ngate"]')?.getAttribute("data-state")).toBe("error");
+    expect(document.querySelector<HTMLButtonElement>("#appliance-progress-retry")?.hidden).toBe(false);
+    expect(document.querySelector<HTMLButtonElement>("#appliance-progress-close")?.hidden).toBe(false);
+
+    document.querySelector<HTMLButtonElement>("#appliance-progress-retry")?.click();
+    await until(() => expect(api.inspectAppliances).toHaveBeenCalledTimes(3));
+    await until(() => {
+      expect(document.querySelector<HTMLDialogElement>("#appliance-progress-dialog")?.open).toBe(false);
+    });
   });
 
   it("старт/стоп идут через мост; ошибка демона — тостом дословно", async () => {
@@ -636,12 +848,12 @@ describe("главное окно 0.3", () => {
 
     fix?.click();
     await until(() => {
-      expect(api.upgradeAppliance).toHaveBeenCalledWith(true);
+      expect(api.upgradeAppliance).toHaveBeenCalledWith(true, "Main");
     });
     // Тост ошибки скрыт кликом, результат — успешным тостом.
     await until(() => {
       expect(document.querySelector("#toast")?.textContent).toContain(
-        "Апплаенс обновлён",
+        "Апплайенсы обновлены",
       );
     });
   });
@@ -888,24 +1100,37 @@ describe("главное окно 0.3", () => {
     });
   });
 
-  it("«Остановить демона»: с подтверждением шлёт Shutdown", async () => {
+  it("«Остановить демона»: один Shutdown, подтверждённый результат и защита от повторных кликов", async () => {
     const { app, backend } = await boot();
-    const api = makeGuiApi();
+    let finishStop: (() => void) | undefined;
+    const confirm = vi.fn(() => true);
+    const api = makeGuiApi({
+      stopDaemon: vi.fn(() => new Promise<void>((resolve) => {
+        finishStop = resolve;
+      })),
+    });
     backend.setGuiApi(api);
-    app.setConfirmAction(() => true);
+    app.setConfirmAction(confirm);
     app.mountApp({ once: true });
     await until(() => {
       expect(gridIds()).toHaveLength(2);
     });
 
-    document.querySelector<HTMLButtonElement>("#cmd-daemon-stop")?.click();
-    await until(() => {
-      expect(api.stopDaemon).toHaveBeenCalledTimes(1);
-    });
-    // Отмена подтверждения — Shutdown не уходит.
+    const first = app.onDaemonStop();
+    const second = app.onDaemonStop();
+    expect(second).toBe(first);
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(api.stopDaemon).toHaveBeenCalledTimes(1);
+    finishStop?.();
+    await Promise.all([first, second]);
+    expect(app.isDaemonDownNow()).toBe(true);
+    expect(document.querySelector("#toast")?.textContent).toContain(
+      "Демон остановлен; бутылки и пробросы остановлены",
+    );
+
+    // Отмена следующего подтверждения — Shutdown не уходит.
     app.setConfirmAction(() => false);
-    document.querySelector<HTMLButtonElement>("#cmd-daemon-stop")?.click();
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await app.onDaemonStop();
     expect(api.stopDaemon).toHaveBeenCalledTimes(1);
   });
 

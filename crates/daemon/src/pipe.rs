@@ -49,77 +49,23 @@ pub async fn dispatch(
             },
         },
         CliRequest::Upgrade { force } => {
-            let Some(manager) = &daemon.manager else {
-                return CliReply::Error {
-                    message: MANAGER_NOT_WIRED.to_string(),
-                };
-            };
-            if force {
-                // Полный сброс: бутылки останавливаются принудительно,
-                // дальше appliance гасит WSL целиком и пере-импортирует
-                // дистрибуцию (кнопка «Сбросить аплаенс» в GUI).
-                let failed = manager.stop_all().await;
-                if !failed.is_empty() {
-                    return CliReply::Error {
-                        message: format!(
-                            "не удалось остановить бутылки: {} — остановите их вручную и повторите",
-                            failed.join(", ")
-                        ),
-                    };
-                }
-            } else {
-                // Живые бутылки держат сессии аплаенса: сносить
-                // дистрибуцию под ними нельзя (Review Focus #2) —
-                // проверка до всего.
-                let live: Vec<String> = manager
-                    .status()
-                    .await
-                    .into_iter()
-                    .filter(|state| is_active_state(&state.state))
-                    .map(|state| state.id)
-                    .collect();
-                if !live.is_empty() {
-                    return CliReply::Error {
-                        message: format!(
-                            "остановите бутылки перед обновлением: {} \
-                             (или `pogrebok upgrade --force` — они будут остановлены)",
-                            live.join(", ")
-                        ),
-                    };
-                }
-            }
-            let (Some(wsl), Some(rootfs)) = (&daemon.wsl, &daemon.rootfs) else {
-                return CliReply::Error {
-                    message: MANAGER_NOT_WIRED.to_string(),
-                };
-            };
-            // Токен аплаенса живёт в каталоге данных демона (paths).
-            let previous = manager.appliance_version().await;
-            match crate::appliance::upgrade_appliance(
-                wsl.as_ref(),
-                &daemon.data_root,
-                rootfs,
-                crate::manager::AGENT_CONNECT_TIMEOUT,
-                force,
-            )
-            .await
+            match crate::upgrade::upgrade(daemon, bottle_core::ipc::ApplianceTarget::Main, force)
+                .await
             {
-                Ok(current) => {
-                    manager.remember_appliance_version(&current).await;
-                    CliReply::Upgraded { previous, current }
-                }
-                Err(error) => CliReply::Error {
-                    message: format!("обновление аплаенса не удалось: {error}"),
-                },
+                Ok((previous, current)) => CliReply::Upgraded { previous, current },
+                Err(message) => CliReply::Error { message },
             }
         }
         CliRequest::ShutdownDaemon => {
-            if let Some(manager) = &daemon.manager {
-                let failed = manager.stop_all().await;
+            let failed = if let Some(manager) = &daemon.manager {
+                let failed = manager.shutdown().await;
                 if !failed.is_empty() {
                     tracing::warn!(ids = ?failed, "часть бутылок не остановилась при shutdown");
                 }
-            }
+                failed
+            } else {
+                Vec::new()
+            };
             // Отменяем serve с задержкой: кадр ответа должен уйти
             // клиенту до остановки транспорта. Без токена (тесты) —
             // просто отвечаем.
@@ -131,7 +77,14 @@ pub async fn dispatch(
                 });
             }
             CliReply::Done {
-                warning: Some("демон останавливается".to_string()),
+                warning: Some(if failed.is_empty() {
+                    "демон останавливается".to_string()
+                } else {
+                    format!(
+                        "демон останавливается; не подтверждена остановка: {}",
+                        failed.join(", ")
+                    )
+                }),
             }
         }
         CliRequest::RoutesCleanup => {

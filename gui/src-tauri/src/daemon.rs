@@ -64,9 +64,19 @@ impl DaemonHandle {
     }
 
     /// Запускает демона `pogrebok-daemon` (резолв как у CLI: env → рядом
-    /// с exe → PATH) с новым сеансовым токеном; повторный вызов при живом
-    /// процессе — ошибка.
+    /// с exe → PATH) с новым сеансовым токеном. Если демон уже работает,
+    /// сначала переподключается по опубликованному токену: второй portable
+    /// не должен порождать проигравший singleton-процесс и затем терять
+    /// управление работающим демоном.
     pub async fn start(&self) -> Result<(), String> {
+        if let Some(existing_token) = load_persisted_token() {
+            if let Some(client) = crate::daemon_client::DaemonClient::new() {
+                if client.connect(&existing_token).await.is_ok() {
+                    *self.token.lock().expect("токен демона не отравлен") = existing_token;
+                    return Ok(());
+                }
+            }
+        }
         let token = crate::daemon_client::generate_token();
         self.start_custom(
             resolve_daemon_path(),

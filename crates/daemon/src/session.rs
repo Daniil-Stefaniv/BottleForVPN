@@ -315,12 +315,15 @@ pub(crate) async fn gui_dispatch(
         },
         GuiRequest::Shutdown => {
             emit(daemon, "daemon.shutdown", serde_json::Map::new());
-            if let Some(manager) = &daemon.manager {
-                let failed = manager.stop_all().await;
+            let failed = if let Some(manager) = &daemon.manager {
+                let failed = manager.shutdown().await;
                 if !failed.is_empty() {
                     tracing::warn!(ids = ?failed, "часть бутылок не остановилась при shutdown");
                 }
-            }
+                failed
+            } else {
+                Vec::new()
+            };
             // Отменяем serve с задержкой: кадр ответа должен уйти
             // клиенту до остановки транспорта.
             if let Some(shutdown) = shutdown {
@@ -330,7 +333,16 @@ pub(crate) async fn gui_dispatch(
                     token.cancel();
                 });
             }
-            GuiReply::Ok
+            if failed.is_empty() {
+                GuiReply::Ok
+            } else {
+                GuiReply::Error {
+                    message: format!(
+                        "демон завершается, но остановка не подтверждена: {}",
+                        failed.join(", ")
+                    ),
+                }
+            }
         }
         GuiRequest::Doctor => match (&daemon.manager, &daemon.wsl) {
             (Some(manager), Some(wsl)) => GuiReply::DoctorReport {
@@ -355,6 +367,20 @@ pub(crate) async fn gui_dispatch(
                 other => GuiReply::Error {
                     message: format!("неожиданный ответ на обновление апплаенса: {other:?}"),
                 },
+            }
+        }
+        GuiRequest::InspectAppliances => match crate::upgrade::inspect(daemon).await {
+            Ok(items) => GuiReply::ApplianceInspections { items },
+            Err(message) => GuiReply::Error { message },
+        },
+        GuiRequest::UpgradeTarget { target, force } => {
+            match crate::upgrade::upgrade(daemon, target, force).await {
+                Ok((previous, current)) => GuiReply::TargetUpgraded {
+                    target,
+                    previous,
+                    current,
+                },
+                Err(message) => GuiReply::Error { message },
             }
         }
         GuiRequest::LogsExport { dest } => {

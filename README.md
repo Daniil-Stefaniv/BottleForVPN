@@ -36,7 +36,7 @@
 - **Microsoft Edge WebView2 Runtime** для GUI. MSI проверяет его и при отсутствии запускает встроенный официальный bootstrapper (в этом случае нужен интернет); для portable WebView2 должен быть установлен заранее.
 - Права администратора один раз — на включение WSL. Для старых host-бутылок дополнительно требуется установка `pogrebok-svc --install` (legacy-режим).
 - Конфиг WireGuard, OpenVPN, OpenConnect (Cisco), openfortivpn (Fortinet), snx-rs (Check Point) либо КриптоПро NGate.
-- Для NGate дополнительно нужны ваши официальные пакеты КриптоПро CSP и `cprongate-console`: из них собирается отдельный appliance. Он не входит в обычную portable-сборку без этих пакетов.
+- Для NGate используются ваши официальные пакеты КриптоПро CSP и `cprongate-console`: из них заранее собирается отдельный appliance. Полные MSI и portable включают готовый `appliance/pogrebok-ngate-rootfs.tar.gz`; на другом ПК он импортируется автоматически при первом запуске NGate-бутылки, отдельно ставить Linux-пакеты не нужно.
 
 ## Установка
 

@@ -17,6 +17,14 @@ on:
         description: 'Существующий тег релиза для повторной сборки (например, v0.3.2); пусто — только проверки'
         required: false
         type: string
+      ngate_rootfs_url:
+        description: 'HTTPS-URL собранного pogrebok-ngate-rootfs.tar.gz; для тега используется переменная репозитория NGATE_ROOTFS_URL'
+        required: false
+        type: string
+      ngate_rootfs_sha256:
+        description: 'SHA-256 NGate rootfs; для тега используется переменная репозитория NGATE_ROOTFS_SHA256'
+        required: false
+        type: string
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -64,10 +72,11 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'не удалось установить WiX' }
           }
           New-Item -ItemType Directory -Force target/release | Out-Null
-          New-Item -ItemType File -Force pogrebok-rootfs.tar.gz, pogrebok-gui.exe | Out-Null
+          New-Item -ItemType File -Force pogrebok-rootfs.tar.gz, pogrebok-ngate-rootfs.tar.gz, pogrebok-gui.exe | Out-Null
           New-Item -ItemType File -Force target/release/pogrebok.exe, target/release/pogrebok-daemon.exe, target/release/pogrebok-svc.exe | Out-Null
           & installer/msi/build-msi.ps1 `
             -RootfsPath pogrebok-rootfs.tar.gz `
+            -NGateRootfsPath pogrebok-ngate-rootfs.tar.gz `
             -GuiExePath pogrebok-gui.exe `
             -OutDir msi-smoke
           $msi = (Get-ChildItem msi-smoke/*.msi | Select-Object -First 1).FullName
@@ -174,12 +183,13 @@ jobs:
   # Полный вертикальный срез env-бутылки на Windows: pogrebok-daemon +
   # pogrebok-scenario (протокол GUI↔демон) + импорт аплаенса + WG-туннель
   # (стенд-сервер в той же WSL-VM) + SOCKS5.
-  # Спека §15: WSL2 на CI-раннерах ограничен, поэтому до приёмки M2 фейл
-  # джобы не роняет пайплайн (фолбэк — agent-integration на Linux-раннере).
+  # Спека §15: Windows/WSL-срез обязателен для релиза; Linux agent-integration
+  # остаётся дополнительной проверкой, но не заменяет реальный WSL-запуск.
   wsl-integration:
     runs-on: windows-latest
     needs: appliance-build
-    continue-on-error: true
+    # Ошибка Windows/WSL интеграции обязана блокировать выпуск: успешная
+    # сборка пакетов не доказывает, что демон может подключиться к агенту.
     # Долгий и дорогой (×2): только теги и ручной запуск.
     if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     steps:
@@ -213,7 +223,7 @@ jobs:
   # SHA256SUMS; публикация GitHub Release с русским текстом.
   release-build:
     runs-on: windows-latest
-    needs: [appliance-build, gui-build]
+    needs: [appliance-build, gui-build, wsl-integration]
     # `always()` нужен из-за матрицы GUI: недоступный macOS-раннер не
     # должен блокировать Windows-релиз, если rootfs и Windows GUI уже
     # опубликованы как артефакты. Их наличие дополнительно проверяют
@@ -221,6 +231,7 @@ jobs:
     if: >-
       always() &&
       needs.appliance-build.result == 'success' &&
+      needs.wsl-integration.result == 'success' &&
       (startsWith(github.ref, 'refs/tags/v') ||
        (github.event_name == 'workflow_dispatch' && startsWith(inputs.release_tag, 'v')))
     # Публикация GitHub Release: GITHUB_TOKEN нужна запись contents
@@ -235,6 +246,22 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: pogrebok-rootfs
+      - name: Скачать и проверить обязательный NGate rootfs
+        shell: pwsh
+        env:
+          NGATE_ROOTFS_URL: ${{ github.event_name == 'workflow_dispatch' && inputs.ngate_rootfs_url || vars.NGATE_ROOTFS_URL }}
+          NGATE_ROOTFS_SHA256: ${{ github.event_name == 'workflow_dispatch' && inputs.ngate_rootfs_sha256 || vars.NGATE_ROOTFS_SHA256 }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:NGATE_ROOTFS_URL) -or
+              [string]::IsNullOrWhiteSpace($env:NGATE_ROOTFS_SHA256)) {
+            throw 'Задайте NGATE_ROOTFS_URL и NGATE_ROOTFS_SHA256 (входы ручного запуска или переменные репозитория). Релиз без NGate rootfs запрещён.'
+          }
+          $uri = [Uri]$env:NGATE_ROOTFS_URL
+          if ($uri.Scheme -ne 'https') { throw 'NGate rootfs разрешено скачивать только по HTTPS' }
+          if ($env:NGATE_ROOTFS_SHA256 -notmatch '^[0-9A-Fa-f]{64}$') { throw 'NGATE_ROOTFS_SHA256 должен содержать 64 hex-символа' }
+          Invoke-WebRequest -UseBasicParsing -Uri $uri -OutFile 'pogrebok-ngate-rootfs.tar.gz'
+          $actual = (Get-FileHash 'pogrebok-ngate-rootfs.tar.gz' -Algorithm SHA256).Hash
+          if ($actual -ne $env:NGATE_ROOTFS_SHA256) { throw 'SHA-256 скачанного NGate rootfs не совпал с заданным' }
       - name: Скачать GUI (windows)
         uses: actions/download-artifact@v4
         with:
@@ -253,14 +280,25 @@ jobs:
             throw "версия GUI ($($guiConf.version)) не совпадает с workspace ($version) — синхронизируйте gui/src-tauri/tauri.conf.json и gui/package.json"
           }
           if (-not (Test-Path 'pogrebok-gui.exe')) { throw 'артефакт pogrebok-gui.exe не скачался' }
+          foreach ($archive in 'pogrebok-rootfs.tar.gz', 'pogrebok-ngate-rootfs.tar.gz') {
+            $applianceVersion = (& tar -xOf $archive 'etc/bottle-appliance-version' 2>$null | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or $applianceVersion -ne $version) {
+              throw "$archive содержит версию '$applianceVersion' вместо '$version' или не является корректным rootfs"
+            }
+          }
+          $ngateEntries = @(& tar -tzf 'pogrebok-ngate-rootfs.tar.gz' | ForEach-Object { $_ -replace '^\./', '' })
+          if ($LASTEXITCODE -ne 0) { throw 'не удалось прочитать NGate rootfs' }
+          foreach ($entry in 'usr/bin/bottle-agent', 'opt/cprongate/ngateconsoleclient', 'opt/cprongate/ngatetun', 'etc/wsl.conf') {
+            if ($ngateEntries -notcontains $entry) { throw "NGate rootfs не содержит $entry" }
+          }
       - name: Собрать release-бинарники
         run: cargo build --release -p daemon -p cli -p svc
       - name: Portable-сборка
         shell: powershell
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-portable.ps1 -RootfsPath pogrebok-rootfs.tar.gz -GuiExePath pogrebok-gui.exe
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-portable.ps1 -RootfsPath pogrebok-rootfs.tar.gz -NGateRootfsPath pogrebok-ngate-rootfs.tar.gz -GuiExePath pogrebok-gui.exe
       - name: MSI-сборка
         shell: powershell
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File installer/msi/build-msi.ps1 -RootfsPath pogrebok-rootfs.tar.gz -GuiExePath pogrebok-gui.exe
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File installer/msi/build-msi.ps1 -RootfsPath pogrebok-rootfs.tar.gz -NGateRootfsPath pogrebok-ngate-rootfs.tar.gz -GuiExePath pogrebok-gui.exe
       - name: Проверить зависимости MSI
         shell: powershell
         run: |
@@ -333,7 +371,7 @@ jobs:
         shell: pwsh
         run: |
           $dir = 'C:\Program Files\Pogrebok'
-          foreach ($f in 'pogrebok.exe','pogrebok-daemon.exe','pogrebok-svc.exe','pogrebok-gui.exe','appliance\pogrebok-rootfs.tar.gz') {
+          foreach ($f in 'pogrebok.exe','pogrebok-daemon.exe','pogrebok-svc.exe','pogrebok-gui.exe','appliance\pogrebok-rootfs.tar.gz','appliance\pogrebok-ngate-rootfs.tar.gz') {
             if (-not (Test-Path (Join-Path $dir $f))) { throw "нет файла: $f" }
           }
           # На runner Runtime может быть предустановлен, поэтому встраивание и
@@ -374,6 +412,9 @@ jobs:
         run: |
           $zip = (Get-ChildItem *.zip).FullName
           Expand-Archive $zip -DestinationPath portable
+          foreach ($f in 'pogrebok-rootfs.tar.gz','pogrebok-ngate-rootfs.tar.gz') {
+            if (-not (Get-ChildItem portable -Recurse -Filter $f | Select-Object -First 1)) { throw "portable не содержит $f" }
+          }
           $cli = (Get-ChildItem portable -Recurse -Filter pogrebok.exe | Select-Object -First 1).FullName
           & $cli --version
           if ($LASTEXITCODE -ne 0) { throw 'portable pogrebok --version не работает' }

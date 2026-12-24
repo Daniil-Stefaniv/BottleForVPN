@@ -3,7 +3,8 @@
   Погребок — MSI (WiX v4/v5, спека §11: полная установка, один UAC).
 
   Состав: ProgramFiles\Pogrebok\{pogrebok.exe, pogrebok-daemon.exe,
-  pogrebok-svc.exe, pogrebok-gui.exe, appliance\pogrebok-rootfs.tar.gz};
+  pogrebok-svc.exe, pogrebok-gui.exe, appliance\pogrebok-rootfs.tar.gz,
+  appliance\pogrebok-ngate-rootfs.tar.gz};
   PATH (machine); служба маршрутов — нашим `pogrebok-svc` с аргументом
   install (custom action после InstallFiles, uninstall-зеркало перед
   RemoveFiles); компоненты WSL — `wsl` с аргументами install
@@ -105,6 +106,9 @@
       </Component>
       <Component Id="rootfs_tar" Directory="ApplianceDir" Guid="D4F86A5B-0C73-4EBD-AF54-8A91C23E4D67">
         <File Id="rootfs.tar.gz" Source="$(RootfsPath)" Name="pogrebok-rootfs.tar.gz" KeyPath="yes" />
+      </Component>
+      <Component Id="ngate_rootfs_tar" Directory="ApplianceDir" Guid="F7A4C918-62D3-4E1B-9C57-0D826B3AE941">
+        <File Id="ngate_rootfs.tar.gz" Source="$(NGateRootfsPath)" Name="pogrebok-ngate-rootfs.tar.gz" KeyPath="yes" />
       </Component>
       <!-- PATH (machine): pogrebok/pogrebok-daemon доступны из любого
            терминала. Ключ реестра — KeyPath компонента (Environment

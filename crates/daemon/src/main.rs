@@ -42,6 +42,8 @@ pub struct Daemon {
     pub started_ts: String,
     /// Корень данных (журналы, generation-seed, токен аплаенса).
     pub data_root: PathBuf,
+    /// Один переимпорт WSL на весь демон; GUI/CLI не гонят параллельные upgrade.
+    pub upgrade_lock: tokio::sync::Mutex<()>,
     /// Сэмплер RSS/CPU процесса (Stats, дельта между вызовами).
     pub sampler: stats::ProcessSampler,
     /// Событийный журнал `events.jsonl` (None — файл недоступен,
@@ -68,6 +70,7 @@ pub(crate) fn test_daemon(
         started_at: std::time::Instant::now(),
         started_ts: bottle_core::events::now_ts(),
         data_root: root.to_path_buf(),
+        upgrade_lock: tokio::sync::Mutex::new(()),
         sampler: stats::ProcessSampler::new(),
         event_log: std::sync::Arc::new(std::sync::Mutex::new(None)),
     })
@@ -111,6 +114,8 @@ mod uds;
 #[cfg(all(test, unix))]
 #[path = "uds_tests.rs"]
 mod uds_tests;
+#[allow(dead_code)]
+mod upgrade;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -209,6 +214,10 @@ pub async fn serve_daemon(
     {
         println!("Канал управления: {}", bottle_core::ipc::DAEMON_PIPE);
         let wsl: Arc<dyn appliance::WslRunner> = Arc::new(appliance::RealWsl::default());
+        // Новый процесс не может принять relay/instance погибшего демона.
+        // Останавливаем только наши VM, чтобы осиротевший VPN не остался
+        // работать при пустом runtime-снимке нового демона.
+        appliance::terminate_owned_appliances(wsl.as_ref()).await;
         let connect = Arc::new(manager::RealAgentConnect::new(
             Arc::clone(&wsl),
             data_dir,
@@ -240,10 +249,21 @@ pub async fn serve_daemon(
             started_at: std::time::Instant::now(),
             started_ts: bottle_core::events::now_ts(),
             data_root,
+            upgrade_lock: tokio::sync::Mutex::new(()),
             sampler: stats::ProcessSampler::new(),
             event_log,
         });
-        pipe::serve(bottle_core::ipc::DAEMON_PIPE, daemon, shutdown).await
+        let result =
+            pipe::serve(bottle_core::ipc::DAEMON_PIPE, Arc::clone(&daemon), shutdown).await;
+        // Ctrl+C и ошибка accept-цикла приходят сюда без GuiRequest::Shutdown.
+        // Повторный вызов после штатного Shutdown идемпотентен.
+        if let Some(manager) = &daemon.manager {
+            let failed = manager.shutdown().await;
+            if !failed.is_empty() {
+                tracing::error!(ids = ?failed, "остановка при завершении демона подтверждена не полностью");
+            }
+        }
+        result
     }
 
     #[cfg(unix)]
@@ -264,6 +284,7 @@ pub async fn serve_daemon(
             started_at: std::time::Instant::now(),
             started_ts: bottle_core::events::now_ts(),
             data_root,
+            upgrade_lock: tokio::sync::Mutex::new(()),
             sampler: stats::ProcessSampler::new(),
             event_log,
         });

@@ -794,6 +794,145 @@ button.copy {
   margin-left: auto;
 }
 
+/* ── Прогресс обновления appliance ────────────────────────────── */
+
+#appliance-progress-dialog {
+  width: calc(100vw - 32px);
+  max-width: 520px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 1.25rem;
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow: 0 18px 60px rgb(0 0 0 / 0.22);
+}
+
+#appliance-progress-dialog::backdrop {
+  background: rgb(0 0 0 / 0.48);
+}
+
+.appliance-progress-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+#appliance-progress-dialog h2 {
+  margin: 0 0 0.35rem;
+  font-size: 1.1rem;
+}
+
+#appliance-progress-stage {
+  margin: 0;
+  line-height: 1.5;
+}
+
+#appliance-progress-value {
+  min-width: 3.5rem;
+  color: var(--fg);
+  font-family: var(--mono);
+  font-size: 1.2rem;
+  text-align: right;
+}
+
+#appliance-progress-bar {
+  display: block;
+  width: 100%;
+  height: 8px;
+  margin: 1rem 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: 4px;
+  background: var(--bg-accent);
+  accent-color: var(--primary);
+}
+
+#appliance-progress-bar::-webkit-progress-bar {
+  border-radius: 4px;
+  background: var(--bg-accent);
+}
+
+#appliance-progress-bar::-webkit-progress-value {
+  border-radius: 4px;
+  background: var(--primary);
+}
+
+#appliance-progress-bar::-moz-progress-bar {
+  border-radius: 4px;
+  background: var(--primary);
+}
+
+.appliance-progress-targets {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--border);
+}
+
+.appliance-progress-targets li {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.75rem;
+  padding: 0.75rem 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.appliance-target-marker {
+  width: 10px;
+  height: 10px;
+  margin-top: 0.3rem;
+  flex-shrink: 0;
+  border: 2px solid var(--state-stopped);
+  border-radius: 50%;
+}
+
+.appliance-progress-targets li[data-state="active"] .appliance-target-marker {
+  border-color: var(--primary);
+  background: var(--primary);
+}
+
+.appliance-progress-targets li[data-state="done"] .appliance-target-marker,
+.appliance-progress-targets li[data-state="manual"] .appliance-target-marker {
+  border-color: var(--state-up);
+  background: var(--state-up);
+}
+
+.appliance-progress-targets li[data-state="error"] .appliance-target-marker {
+  border-color: var(--danger);
+  background: var(--danger);
+}
+
+.appliance-progress-targets li strong {
+  display: block;
+  font-size: 0.86rem;
+}
+
+.appliance-target-detail {
+  display: block;
+  margin-top: 0.2rem;
+  color: var(--fg-muted);
+  font-size: 0.78rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+#appliance-progress-note {
+  margin: 0.85rem 0 0;
+  line-height: 1.5;
+}
+
+#appliance-progress-error {
+  margin: 0.85rem 0 0;
+  color: var(--danger);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+#appliance-progress-dialog .form-actions {
+  margin-top: 1rem;
+}
+
 /* ── Диалог авторизации VPN (auth-user-pass) ────────────────────── */
 
 #creds-dialog,

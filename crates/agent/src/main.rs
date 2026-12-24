@@ -14,6 +14,7 @@ use clap::{Parser, Subcommand};
 
 use agent::bottles::Bottles;
 use agent::control::{detect_vm_ip, serve, AgentState, ControlConfig, DEFAULT_CONTROL_PORT};
+use agent::netns::NetworkScope;
 use agent::relay_run::{parse_forward_spec, run_relay};
 use agent::token::load_or_create_token;
 use bottle_core::protocol::ForwardPort;
@@ -42,6 +43,9 @@ enum Command {
         /// WSL должны использовать отдельный порт.
         #[arg(long, default_value_t = DEFAULT_CONTROL_PORT)]
         control_port: u16,
+        /// Уникальная область namespace, veth и подсетей этого appliance.
+        #[arg(long, default_value = "main", value_name = "main|ngate")]
+        network_scope: NetworkScope,
     },
     /// Запустить relay (SOCKS5 + пробросы) внутри namespace бутылки.
     ///
@@ -66,7 +70,8 @@ async fn main() -> ExitCode {
             vm_ip,
             boot,
             control_port,
-        } => run_serve(vm_ip, boot, control_port).await,
+            network_scope,
+        } => run_serve(vm_ip, boot, control_port, network_scope).await,
         Command::Relay {
             socks5_port,
             forward,
@@ -98,6 +103,7 @@ async fn run_serve(
     vm_ip_override: Option<Ipv4Addr>,
     boot: bool,
     control_port: u16,
+    network_scope: NetworkScope,
 ) -> std::io::Result<()> {
     let config = ControlConfig::default();
 
@@ -122,9 +128,9 @@ async fn run_serve(
     }
 
     let bottles = if boot {
-        Bottles::with_boot_cleanup()
+        Bottles::with_boot_cleanup_in(network_scope)
     } else {
-        Bottles::new()
+        Bottles::new_in(network_scope)
     };
     let state = Arc::new(AgentState::new(token, vm_ip, Arc::new(bottles)));
     let shutdown = tokio_util::sync::CancellationToken::new();

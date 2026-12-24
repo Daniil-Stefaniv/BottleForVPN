@@ -221,6 +221,31 @@
         </form>
       </dialog>
 
+      <!-- Обновление release: реальные этапы, без фиктивного таймера прогресса. -->
+      <dialog id="appliance-progress-dialog" aria-labelledby="appliance-progress-title">
+        <div class="appliance-progress-head">
+          <div>
+            <h2 id="appliance-progress-title">Обновление апплайенсов</h2>
+            <p id="appliance-progress-stage" class="section-hint" aria-live="polite">
+              Подготовка…
+            </p>
+          </div>
+          <strong id="appliance-progress-value" aria-label="Процент выполнения">0%</strong>
+        </div>
+        <progress id="appliance-progress-bar" max="100" value="0" aria-label="Прогресс обновления"></progress>
+        <ol id="appliance-progress-targets" class="appliance-progress-targets"></ol>
+        <p id="appliance-progress-note" class="section-hint">
+          Не закрывайте приложение во время обновления. Это может занять несколько минут.
+        </p>
+        <p id="appliance-progress-error" role="alert" hidden></p>
+        <div class="form-actions">
+          <button type="button" id="appliance-progress-retry" class="primary" hidden>
+            Повторить
+          </button>
+          <button type="button" id="appliance-progress-close" hidden>Закрыть</button>
+        </div>
+      </dialog>
+
       <!-- Фактический challenge Linux VPN-клиента; код существует только в памяти. -->
       <dialog id="otp-dialog" aria-labelledby="otp-title">
         <form id="otp-form">

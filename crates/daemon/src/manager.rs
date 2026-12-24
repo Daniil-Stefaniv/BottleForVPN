@@ -18,9 +18,10 @@
 //! Живучесть (T11, спека §9): health-цикл ([`BottleManager::health_pass`],
 //! период [`HEALTH_CHECK_PERIOD`]) опрашивает агента; смерть агента
 //! переводит env-бутылки в `Degraded` (локальная метка — бутылки не
-//! трогаем, WSL лежит), воскрешение — пере-поднимает их (новые порты,
-//! свежий конфиг, новое поколение; призраки в аплаенсе гасит `Down`
-//! старого поколения). Host-бутылки цикл проверяет по живости их
+//! трогаем, WSL лежит), воскрешение сверяет их фактический статус: живой
+//! туннель принимается без перезапуска, а потерянный пере-поднимается
+//! (новые порты, свежий конфиг, новое поколение; призраки в аплаенсе гасит
+//! `Down` старого поколения). Host-бутылки цикл проверяет по живости их
 //! собственного интерфейса (рулинг префлайта: не слепой stop). Смерть
 //! relay-задачи (не по остановке) помечает бутылку `Degraded{причина}`.
 //! Сон/резюме хоста покрывается тем же циклом.
@@ -39,7 +40,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -51,7 +52,7 @@ use bottle_core::protocol::{
 };
 use relay_lib::forward::{serve_forward, TargetAddr};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio::task::JoinSet;
 
 use crate::appliance::{
@@ -123,6 +124,13 @@ pub trait AgentConnect: Send + Sync {
     /// Health-проба appliance конкретного протокола.
     async fn alive_for(&self, _protocol: TunnelProtocol) -> bool {
         self.alive().await
+    }
+
+    /// Аварийно завершает appliance после неподтверждённого `Down`.
+    /// Используется только при shutdown всего демона: это гарантированно
+    /// убивает оставшийся VPN-процесс, даже если control-канал уже не работает.
+    async fn terminate_for(&self, _protocol: TunnelProtocol) -> Result<(), DaemonError> {
+        Ok(())
     }
 
     /// Состояния туннелей отдельно от доступности самого appliance.
@@ -221,6 +229,23 @@ impl AgentConnect for RealAgentConnect {
             }
         }
     }
+
+    async fn terminate_for(&self, protocol: TunnelProtocol) -> Result<(), DaemonError> {
+        let distribution = if protocol == TunnelProtocol::Ngate {
+            NGATE_DISTRIBUTION
+        } else {
+            crate::appliance::DISTRIBUTION
+        };
+        self.wsl
+            .run(&["--terminate", distribution], None)
+            .await
+            .map(|_| ())
+            .map_err(|error| {
+                DaemonError::Appliance(format!(
+                    "не удалось аварийно завершить appliance {distribution}: {error}"
+                ))
+            })
+    }
 }
 
 /// Текущее время в unix-миллисекундах (источник значения generation-seed).
@@ -266,6 +291,10 @@ pub struct ResilienceTiming {
     /// попытки, за пределами списка — последняя (5с/15с/60с/60с…,
     /// бесконечно).
     pub reconnect_backoff: Vec<Duration>,
+    /// Паузы между повторными stop/start одной бутылки после смерти туннеля.
+    /// Первое восстановление немедленное; задержка применяется только к
+    /// следующим попыткам, чтобы постоянный сбой не создавал быстрый цикл.
+    pub tunnel_restart_backoff: Vec<Duration>,
 }
 
 impl Default for ResilienceTiming {
@@ -274,6 +303,11 @@ impl Default for ResilienceTiming {
             reconnect_backoff: vec![
                 Duration::from_secs(5),
                 Duration::from_secs(15),
+                Duration::from_secs(60),
+            ],
+            tunnel_restart_backoff: vec![
+                Duration::from_secs(15),
+                Duration::from_secs(30),
                 Duration::from_secs(60),
             ],
         }
@@ -288,6 +322,39 @@ impl ResilienceTiming {
             .get(attempt as usize)
             .copied()
             .unwrap_or(Duration::from_secs(60))
+    }
+
+    /// Пауза перед следующим автоматическим restart туннеля.
+    fn tunnel_backoff(&self, attempt: u32) -> Duration {
+        self.tunnel_restart_backoff
+            .get(attempt as usize)
+            .copied()
+            .unwrap_or(Duration::from_secs(60))
+    }
+}
+
+/// Счётчик и расписание автоматических restart одной бутылки.
+#[derive(Debug, Default)]
+struct TunnelRecovery {
+    attempts: u32,
+    next_attempt: Option<tokio::time::Instant>,
+    /// Последовательные ответы `down`; одиночный сбой чтения data-plane
+    /// ещё не является подтверждённой смертью работающего туннеля.
+    failed_probes: u8,
+}
+
+/// Результат раздельной пробы активных appliance.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ApplianceHealth {
+    /// `None`: активных Main-бутылок нет и проба не требовалась.
+    main: Option<bool>,
+    /// `None`: активных NGate-бутылок нет и проба не требовалась.
+    ngate: Option<bool>,
+}
+
+impl ApplianceHealth {
+    fn all_alive(self) -> bool {
+        self.main != Some(false) && self.ngate != Some(false)
     }
 }
 
@@ -309,6 +376,9 @@ struct HealthState {
     /// restore_after_recovery видит флаг между своим stop и start и
     /// пропускает пере-подъём.
     user_abort: std::collections::HashSet<String>,
+    /// Независимые расписания restart: сбой одной бутылки не задерживает
+    /// остальные и не меняет backoff reconnect всего appliance.
+    tunnel_recoveries: HashMap<String, TunnelRecovery>,
 }
 
 impl Default for HealthState {
@@ -319,6 +389,7 @@ impl Default for HealthState {
             next_attempt: None,
             restoring: std::collections::HashSet::default(),
             user_abort: std::collections::HashSet::default(),
+            tunnel_recoveries: HashMap::new(),
         }
     }
 }
@@ -416,6 +487,12 @@ pub struct BottleManager {
     host: Arc<HostManager>,
     /// Живые (и упавшие с ошибкой) бутылки по id.
     runtime: Mutex<HashMap<String, Runtime>>,
+    /// Общий барьер запуска и shutdown. Обычные старты держат read-доступ
+    /// и могут идти параллельно; shutdown сначала запрещает новые старты,
+    /// затем через write-доступ ждёт завершения уже начатых.
+    lifecycle: RwLock<()>,
+    /// Финальная остановка необратима для этого экземпляра менеджера.
+    shutting_down: AtomicBool,
     /// Счётчик поколений маркеров `starting` в пределах запуска —
     /// младшие биты instance (см. [`Runtime::generation`]).
     generations: AtomicU64,
@@ -425,9 +502,9 @@ pub struct BottleManager {
     resilience: ResilienceTiming,
     /// Состояние health-цикла.
     health: Mutex<HealthState>,
-    /// Версия аплаенса из последнего успешного handshake (для сводок
-    /// logs export и диагностики doctor); `None` — не подключались.
-    appliance_version: Mutex<Option<String>>,
+    /// Версии апплайенсов из последних успешных handshake по целям;
+    /// NGate не перезаписывает версию основного appliance.
+    appliance_versions: Mutex<HashMap<bottle_core::ipc::ApplianceTarget, String>>,
     /// Сервер одного релея (инъекция для теста смерти задачи).
     relay_serve: RelayServe,
     /// Канал смертей relay-задач env-бутылок (дренируется health-циклом).
@@ -654,11 +731,13 @@ impl BottleManager {
             connect,
             host: Arc::new(host),
             runtime: Mutex::new(HashMap::new()),
+            lifecycle: RwLock::new(()),
+            shutting_down: AtomicBool::new(false),
             generations: AtomicU64::new(0),
             boot_seed,
             resilience: ResilienceTiming::default(),
             health: Mutex::new(HealthState::default()),
-            appliance_version: Mutex::new(None),
+            appliance_versions: Mutex::new(HashMap::new()),
             relay_serve: real_relay_serve(),
             relay_tx,
             relay_rx: Mutex::new(relay_rx),
@@ -827,9 +906,9 @@ impl BottleManager {
         }
     }
 
-    /// Проверяет только те appliance, где есть активные бутылки. Смешанный
-    /// набор основной + NGate считается здоровым, когда отвечают оба VM.
-    async fn active_appliances_alive(&self) -> bool {
+    /// Проверяет только те appliance, где есть активные бутылки. Результаты
+    /// сохраняются раздельно: недоступность NGate не должна деградировать Main.
+    async fn probe_active_appliances(&self) -> ApplianceHealth {
         let active_ids: Vec<String> = {
             let runtime = self.runtime.lock().await;
             runtime
@@ -855,8 +934,17 @@ impl BottleManager {
             }
             (main_needed, ngate_needed)
         };
-        (!main_needed || self.connect.alive_for(TunnelProtocol::WireGuard).await)
-            && (!ngate_needed || self.connect.alive_for(TunnelProtocol::Ngate).await)
+        let main = if main_needed {
+            Some(self.connect.alive_for(TunnelProtocol::WireGuard).await)
+        } else {
+            None
+        };
+        let ngate = if ngate_needed {
+            Some(self.connect.alive_for(TunnelProtocol::Ngate).await)
+        } else {
+            None
+        };
+        ApplianceHealth { main, ngate }
     }
 
     /// Один проход цикла живучести (T11, спека §9):
@@ -872,6 +960,12 @@ impl BottleManager {
     ///    повторные пробы по бэкоффу; воскрешение → пере-подъём всех
     ///    бутылок, деградированных по здоровью.
     pub async fn health_pass(&self) {
+        // Весь health-проход сериализован со shutdown: восстановление не
+        // может вклиниться между stop_all и завершением процесса.
+        let _lifecycle_guard = self.lifecycle.read().await;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
         self.collect_relay_deaths().await;
         self.host.collect_relay_deaths().await;
         self.host.check_iface_alive().await;
@@ -880,10 +974,22 @@ impl BottleManager {
         // спать, восстанавливать некого, а alive-проба — это запуск
         // wsl.exe каждые HEALTH_CHECK_PERIOD вечно (T11-концерн,
         // M3-бэклог). Первый start разбудит аплаенс сам.
-        let has_active_env = {
+        let (has_active_env, has_starting_env) = {
             let runtime = self.runtime.lock().await;
-            runtime.values().any(|entry| is_active(&entry.state))
+            (
+                runtime.values().any(|entry| is_active(&entry.state)),
+                runtime
+                    .values()
+                    .any(|entry| matches!(entry.state, BottleState::Starting)),
+            )
         };
+        // Up может ждать VPN до 60 секунд. Проба через тот же синхронный
+        // connector в этот момент не доказывает смерть appliance: она лишь
+        // ждёт завершения Up и по тайм-ауту ошибочно деградирует соседние
+        // бутылки. Следующий health-период после завершения запуска всё проверит.
+        if has_starting_env {
+            return;
+        }
         if !has_active_env {
             return;
         }
@@ -897,7 +1003,8 @@ impl BottleManager {
         {
             return;
         }
-        let agent_alive = self.active_appliances_alive().await;
+        let appliances = self.probe_active_appliances().await;
+        let agent_alive = appliances.all_alive();
         let restore_agent = agent_alive && !health.agent_up;
         let first_failure = !agent_alive && health.agent_up;
         let mut backoff = None;
@@ -926,9 +1033,17 @@ impl BottleManager {
                 ?backoff,
                 "агент аплаенса не отвечает: env-бутылки деградированы, повторная проба по бэкоффу"
             );
-            self.degrade_env_bottles().await;
         }
-        if agent_alive {
+        if !agent_alive {
+            self.degrade_env_bottles(appliances).await;
+            // Цели восстанавливаются независимо: вернувшийся NGate можно
+            // принять или перезапустить, даже пока Main всё ещё недоступен.
+            // Для недоступной цели Status вернёт ошибку и restart отложится.
+            self.restore_after_recovery().await;
+        }
+        if appliances.main == Some(true) || appliances.ngate == Some(true) {
+            // Сбой одной VM не отключает наблюдение и восстановление туннелей
+            // в другой, исправной VM.
             self.recover_dead_tunnels().await;
         }
     }
@@ -960,6 +1075,7 @@ impl BottleManager {
             .iter()
             .any(|(_, protocol)| *protocol == TunnelProtocol::Ngate);
         let mut dead = Vec::new();
+        let mut alive = Vec::new();
         for (needed, protocol) in [
             (main_needed, TunnelProtocol::WireGuard),
             (ngate_needed, TunnelProtocol::Ngate),
@@ -968,31 +1084,72 @@ impl BottleManager {
                 continue;
             }
             match self.connect.tunnel_states_for(protocol).await {
-                Ok(states) => dead.extend(
-                    states
-                        .into_iter()
-                        .filter(|status| status.state != "up")
-                        .map(|status| status.id),
-                ),
+                Ok(states) => {
+                    for status in states {
+                        if status.state == "up" {
+                            alive.push(status.id);
+                        } else {
+                            dead.push((status.id, status.detail));
+                        }
+                    }
+                }
                 Err(error) => {
                     tracing::debug!(%error, ?protocol, "не удалось получить состояния туннелей")
                 }
             }
         }
+        // Не обнуляем backoff на первом же `up` после restart: процесс мог
+        // подняться и снова упасть через секунду. Только туннель, переживший
+        // окно отложенной повторной попытки, считается стабильным.
+        let now = tokio::time::Instant::now();
+        {
+            let mut health = self.health.lock().await;
+            for id in alive {
+                if let Some(recovery) = health.tunnel_recoveries.get_mut(&id) {
+                    recovery.failed_probes = 0;
+                }
+                let stable = health
+                    .tunnel_recoveries
+                    .get(&id)
+                    .and_then(|recovery| recovery.next_attempt)
+                    .is_none_or(|at| now >= at);
+                if stable {
+                    health.tunnel_recoveries.remove(&id);
+                }
+            }
+        }
         let mut changed = Vec::new();
-        for id in dead {
+        for (id, detail) in dead {
             if !candidates.iter().any(|(candidate, _)| candidate == &id) {
                 continue;
             }
+            let confirmed = {
+                let mut health = self.health.lock().await;
+                let recovery = health.tunnel_recoveries.entry(id.clone()).or_default();
+                recovery.failed_probes = recovery.failed_probes.saturating_add(1);
+                if recovery.failed_probes < 2 {
+                    tracing::warn!(id = %id, ?detail, "туннель не прошёл health-пробу; подтверждение на следующем проходе");
+                    false
+                } else {
+                    recovery.failed_probes = 0;
+                    true
+                }
+            };
+            if !confirmed {
+                continue;
+            }
+            tracing::warn!(id = %id, ?detail, "потеря туннеля подтверждена двумя пробами: подготовка восстановления");
+            let reason = detail
+                .map(|detail| format!("{detail}; подготовка восстановления"))
+                .unwrap_or_else(|| {
+                    "VPN-туннель не работает; подготовка восстановления".to_string()
+                });
             let mut runtime = self.runtime.lock().await;
             if let Some(entry) = runtime.get_mut(&id) {
                 if !entry.health_degraded
                     && matches!(entry.state, BottleState::Up | BottleState::Degraded { .. })
                 {
-                    entry.state = BottleState::Degraded {
-                        reason: "процесс VPN-туннеля завершился; подготовка восстановления"
-                            .to_string(),
-                    };
+                    entry.state = BottleState::Degraded { reason };
                     entry.health_degraded = true;
                     changed.push(runtime_snapshot(&id, entry));
                 }
@@ -1004,25 +1161,46 @@ impl BottleManager {
         self.restore_after_recovery().await;
     }
 
-    /// Смерть агента: env-бутылки `Up`/`Degraded` получают локальную
-    /// метку `Degraded` (T11): туннель мёртв вместе с WSL, но слушатели
-    /// и задачи демона не трогаем — после воскрешения они заменяются
-    /// пере-подъёмом, а до него порты остаются занятыми за бутылкой.
-    async fn degrade_env_bottles(&self) {
+    /// Смерть агента: только env-бутылки недоступного appliance получают
+    /// локальную метку `Degraded` (T11). Например, ожидание ответа NGate не
+    /// должно останавливать уже работающие Main-бутылки. Слушатели и задачи
+    /// демона не трогаем — после восстановления они заменяются пере-подъёмом.
+    async fn degrade_env_bottles(&self, appliances: ApplianceHealth) {
         const REASON: &str =
             "агент аплаенса не отвечает (WSL не работает?); авто-восстановление продолжается";
         let changed: Vec<RuntimeState> = {
             let mut runtime = self.runtime.lock().await;
+            let registry = self.registry.read().expect("реестр профилей");
             let mut changed = Vec::new();
             for (id, entry) in runtime.iter_mut() {
-                if matches!(entry.state, BottleState::Up | BottleState::Degraded { .. }) {
-                    entry.state = BottleState::Degraded {
-                        reason: REASON.to_string(),
-                    };
-                    entry.health_degraded = true;
-                    changed.push(runtime_snapshot(id, entry));
-                    tracing::warn!(id = %id, "бутылка деградирована: агент аплаенса недоступен");
+                if entry.health_degraded
+                    || !matches!(entry.state, BottleState::Up | BottleState::Degraded { .. })
+                {
+                    continue;
                 }
+                let is_ngate = registry.get(id).is_some_and(|full| {
+                    matches!(
+                        full.profile.vpn,
+                        VpnConfig::Env {
+                            protocol: TunnelProtocol::Ngate,
+                            ..
+                        }
+                    )
+                });
+                let target_alive = if is_ngate {
+                    appliances.ngate
+                } else {
+                    appliances.main
+                };
+                if target_alive != Some(false) {
+                    continue;
+                }
+                entry.state = BottleState::Degraded {
+                    reason: REASON.to_string(),
+                };
+                entry.health_degraded = true;
+                changed.push(runtime_snapshot(id, entry));
+                tracing::warn!(id = %id, "бутылка деградирована: агент аплаенса недоступен");
             }
             changed
         };
@@ -1032,22 +1210,112 @@ impl BottleManager {
     }
 
     /// Восстановление env-бутылок после возвращения агента либо завершения
-    /// туннеля. Полный путь stop → start заново резервирует порты и создаёт
-    /// новое instance-поколение. OTP-бутылки автоматически не поднимаются:
-    /// новый процесс VPN мог бы неожиданно запросить второй фактор.
+    /// туннеля. Сначала состояние сверяется с аплаенсом: живой туннель
+    /// принимается без stop → start, с сохранением слушателей, relay-задач
+    /// и instance-поколения. Полный перезапуск нужен только для `down` либо
+    /// отсутствующего id. OTP-бутылки после настоящей потери туннеля
+    /// автоматически не поднимаются: новый процесс VPN мог бы запросить
+    /// второй фактор.
     async fn restore_after_recovery(&self) {
-        let ids: Vec<String> = {
+        let candidates: Vec<(String, TunnelProtocol)> = {
             let runtime = self.runtime.lock().await;
+            let health = self.health.lock().await;
+            let registry = self.registry.read().expect("реестр профилей");
+            let now = tokio::time::Instant::now();
             runtime
                 .iter()
                 .filter(|(_, entry)| {
                     entry.health_degraded
                         && matches!(entry.state, BottleState::Up | BottleState::Degraded { .. })
                 })
-                .map(|(id, _)| id.clone())
+                .filter(|(id, _)| {
+                    health
+                        .tunnel_recoveries
+                        .get(*id)
+                        .and_then(|recovery| recovery.next_attempt)
+                        .is_none_or(|at| now >= at)
+                })
+                .map(|(id, _)| {
+                    let protocol = registry.get(id).map_or(TunnelProtocol::WireGuard, |full| {
+                        match full.profile.vpn {
+                            VpnConfig::Env { protocol, .. } => protocol,
+                            VpnConfig::Host { .. } => TunnelProtocol::WireGuard,
+                        }
+                    });
+                    (id.clone(), protocol)
+                })
                 .collect()
         };
-        for id in ids {
+        let main_needed = candidates
+            .iter()
+            .any(|(_, protocol)| *protocol != TunnelProtocol::Ngate);
+        let ngate_needed = candidates
+            .iter()
+            .any(|(_, protocol)| *protocol == TunnelProtocol::Ngate);
+        let mut main_states: Option<HashMap<String, String>> = None;
+        let mut ngate_states: Option<HashMap<String, String>> = None;
+        for (needed, protocol) in [
+            (main_needed, TunnelProtocol::WireGuard),
+            (ngate_needed, TunnelProtocol::Ngate),
+        ] {
+            if !needed {
+                continue;
+            }
+            match self.connect.tunnel_states_for(protocol).await {
+                Ok(states) => {
+                    let states = states
+                        .into_iter()
+                        .map(|status| (status.id, status.state))
+                        .collect();
+                    if protocol == TunnelProtocol::Ngate {
+                        ngate_states = Some(states);
+                    } else {
+                        main_states = Some(states);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, ?protocol, "не удалось сверить состояния туннелей: перезапуск отложен до следующей health-пробы");
+                }
+            }
+        }
+
+        for (id, protocol) in candidates {
+            let states = if protocol == TunnelProtocol::Ngate {
+                &ngate_states
+            } else {
+                &main_states
+            };
+            let Some(states) = states else {
+                tracing::info!(id = %id, ?protocol, "восстановление отложено: фактическое состояние туннеля неизвестно");
+                continue;
+            };
+            if states.get(&id).is_some_and(|state| state.as_str() == "up") {
+                // Между Status и этим локом пользователь мог остановить
+                // бутылку. Воскрешаем только запись, всё ещё ожидающую
+                // health-восстановления; чужой stop/restart не перезаписываем.
+                let adopted = {
+                    let mut runtime = self.runtime.lock().await;
+                    let mut health = self.health.lock().await;
+                    let mut changed = None;
+                    if let Some(entry) = runtime.get_mut(&id) {
+                        if entry.health_degraded
+                            && matches!(entry.state, BottleState::Up | BottleState::Degraded { .. })
+                        {
+                            entry.state = BottleState::Up;
+                            entry.health_degraded = false;
+                            health.tunnel_recoveries.remove(&id);
+                            changed = Some(runtime_snapshot(&id, entry));
+                        }
+                    }
+                    changed
+                };
+                if let Some(state) = adopted {
+                    tracing::info!(id = %id, ?protocol, "аплаенс подтвердил живой туннель: состояние синхронизировано без перезапуска");
+                    self.emit_runtime(state);
+                }
+                continue;
+            }
+
             let manual_reason = {
                 let registry = self.registry.read().expect("реестр профилей");
                 registry.get(&id).and_then(|full| match full.profile.vpn {
@@ -1070,10 +1338,19 @@ impl BottleManager {
                         self.health.lock().await.restoring.remove(&id);
                         continue;
                     }
+                    let delay = {
+                        let mut health = self.health.lock().await;
+                        let recovery = health.tunnel_recoveries.entry(id.clone()).or_default();
+                        let delay = self.resilience.tunnel_backoff(recovery.attempts);
+                        recovery.attempts = recovery.attempts.saturating_add(1);
+                        recovery.next_attempt = Some(tokio::time::Instant::now() + delay);
+                        delay
+                    };
+                    tracing::info!(id = %id, ?delay, "задержка перед следующим автоматическим восстановлением назначена");
                     if let Some(reason) = manual_reason {
                         tracing::info!(id = %id, "автовосстановление с OTP пропущено: нужен ручной запуск");
                         self.fail_recovery(&id, reason).await;
-                    } else if let Err(error) = self.start(&id).await {
+                    } else if let Err(error) = self.start_inner(&id).await {
                         tracing::warn!(id = %id, %error, "восстановление бутылки не удалось");
                         self.fail_recovery(&id, error.to_string()).await;
                     }
@@ -1165,6 +1442,19 @@ impl BottleManager {
     /// `starting` с подсказкой обновить их через «Логин и пароль»
     /// (0.3: интерактивного запроса кредов у демона больше нет).
     pub async fn start(&self, id: &str) -> Result<CliReply, DaemonError> {
+        let _lifecycle_guard = self.lifecycle.read().await;
+        self.start_inner(id).await
+    }
+
+    /// Запуск при уже удерживаемом read-guard жизненного цикла.
+    /// Health вызывает этот метод напрямую: повторный read-lock во время
+    /// ожидающего shutdown/write-lock привёл бы к взаимной блокировке.
+    async fn start_inner(&self, id: &str) -> Result<CliReply, DaemonError> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Ok(CliReply::Error {
+                message: "демон останавливается — запуск новых бутылок запрещён".to_string(),
+            });
+        }
         let full = {
             let registry = self.registry.read().expect("реестр профилей");
             if registry.is_empty() {
@@ -1348,8 +1638,65 @@ impl BottleManager {
         }
     }
 
+    /// Финальный shutdown: запрещает новые старты, ждёт уже идущие и только
+    /// затем останавливает весь runtime. Health-восстановление по тому же
+    /// флагу прекращается ДО teardown, а не после отмены pipe-сервера.
+    /// Если `Down` не подтверждён, соответствующая dedicated WSL VM
+    /// завершается принудительно — VPN не должен пережить остановку демона.
+    pub async fn shutdown(&self) -> Vec<String> {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let _lifecycle_guard = self.lifecycle.write().await;
+        let failed = self.stop_all().await;
+        if failed.is_empty() {
+            return failed;
+        }
+
+        let failed_with_protocols: Vec<(String, Option<TunnelProtocol>)> = {
+            let registry = self.registry.read().expect("реестр профилей");
+            failed
+                .into_iter()
+                .map(|id| {
+                    let protocol = match registry.get(&id) {
+                        Some(full) => match full.profile.vpn {
+                            VpnConfig::Env { protocol, .. } => protocol,
+                            // Host VPN не живёт в WSL: завершать appliance из-за
+                            // ошибки остановки Windows-клиента нельзя.
+                            VpnConfig::Host { .. } => return (id, None),
+                        },
+                        // Runtime без профиля historically относится к Main.
+                        None => TunnelProtocol::WireGuard,
+                    };
+                    (id, Some(protocol))
+                })
+                .collect()
+        };
+        let mut unresolved: Vec<(String, Option<TunnelProtocol>)> = failed_with_protocols;
+        for protocol in [TunnelProtocol::WireGuard, TunnelProtocol::Ngate] {
+            if !unresolved
+                .iter()
+                .any(|(_, current)| *current == Some(protocol))
+            {
+                continue;
+            }
+            match self.connect.terminate_for(protocol).await {
+                Ok(()) => {
+                    tracing::warn!(
+                        ?protocol,
+                        "Down не подтверждён: appliance завершён принудительно"
+                    );
+                    unresolved.retain(|(_, current)| *current != Some(protocol));
+                }
+                Err(error) => {
+                    tracing::error!(?protocol, %error, "аварийное завершение appliance не удалось");
+                }
+            }
+        }
+        unresolved.into_iter().map(|(id, _)| id).collect()
+    }
+
     /// Останавливает все активные бутылки по одной (best effort) — перед
-    /// полным сбросом аплаенса (`upgrade --force`) и при остановке демона.
+    /// полным сбросом аплаенса (`upgrade --force`). Для завершения демона
+    /// используется [`BottleManager::shutdown`], блокирующий новые старты.
     /// Возвращает id бутылок, которые остановить не удалось.
     pub async fn stop_all(&self) -> Vec<String> {
         let ids: Vec<String> = self
@@ -1442,8 +1789,9 @@ impl BottleManager {
 
         // Down несёт поколение вынутой записи — опускаем именно свою
         // бутылку (чужую агент отвергнет STALE_INSTANCE).
-        if let Err(error) = self.send_down(id, runtime.generation).await {
-            tracing::warn!(id, %error, "агенту не удалось отправить Down; продолжаю остановку");
+        let down_error = self.send_down(id, runtime.generation).await.err();
+        if let Some(error) = &down_error {
+            tracing::warn!(id, %error, "агенту не удалось отправить Down; продолжаю локальную остановку");
         }
 
         // Погасить задачи (join — чтобы порты гарантированно освободились
@@ -1459,6 +1807,14 @@ impl BottleManager {
             socks5: None,
             forwards: Vec::new(),
         });
+        if let Some(error) = down_error {
+            tracing::warn!(id, "локальная остановка завершена без подтверждения агента");
+            return Ok(CliReply::Error {
+                message: format!(
+                    "Локальные пробросы остановлены, но VPN в appliance не подтвердил остановку: {error}"
+                ),
+            });
+        }
         tracing::info!(id, "бутылка остановлена");
         Ok(CliReply::Stopped {
             id: id.to_string(),
@@ -1480,26 +1836,68 @@ impl BottleManager {
         bottles
     }
 
-    /// Версия аплаенса из последнего успешного handshake;
-    /// `None` — в этой сессии аплаенс не подключался.
+    /// Версия основного апплайенса из последнего успешного handshake.
     pub async fn appliance_version(&self) -> Option<String> {
-        self.appliance_version.lock().await.clone()
+        self.appliance_version_for(bottle_core::ipc::ApplianceTarget::Main)
+            .await
     }
 
-    /// Запоминает версию аплаенса из свежего handshake (сводки
-    /// `logs export`, диагностика `doctor`, ответ `upgrade`).
+    /// Версия конкретного appliance, не смешанная с версией другой VM.
+    pub async fn appliance_version_for(
+        &self,
+        target: bottle_core::ipc::ApplianceTarget,
+    ) -> Option<String> {
+        self.appliance_versions.lock().await.get(&target).cloned()
+    }
+
+    /// Запоминает версию основного appliance из свежего handshake.
     pub async fn remember_appliance_version(&self, version: &str) {
-        *self.appliance_version.lock().await = Some(version.to_string());
+        self.remember_appliance_version_for(bottle_core::ipc::ApplianceTarget::Main, version)
+            .await;
     }
 
-    /// Активная проверка основного appliance: wake + Hello без Up и без
-    /// переимпорта уже установленной дистрибуции. Doctor вызывает её только
-    /// когда дистрибуция есть, поэтому чистая машина остаётся в lazy-import.
+    /// Запоминает версию конкретного appliance.
+    pub async fn remember_appliance_version_for(
+        &self,
+        target: bottle_core::ipc::ApplianceTarget,
+        version: &str,
+    ) {
+        self.appliance_versions
+            .lock()
+            .await
+            .insert(target, version.to_string());
+    }
+
+    /// Активная проверка основного appliance без Up и переимпорта.
     pub async fn probe_appliance(&self) -> Result<String, DaemonError> {
-        let handle = self.connect.connect().await?;
+        self.probe_appliance_for(bottle_core::ipc::ApplianceTarget::Main)
+            .await
+    }
+
+    /// Wake + Hello нужной VM. Вызывать только для уже установленной
+    /// дистрибуции: чистая машина сохраняет отложенный первый импорт.
+    pub async fn probe_appliance_for(
+        &self,
+        target: bottle_core::ipc::ApplianceTarget,
+    ) -> Result<String, DaemonError> {
+        let protocol = match target {
+            bottle_core::ipc::ApplianceTarget::Main => TunnelProtocol::WireGuard,
+            bottle_core::ipc::ApplianceTarget::Ngate => TunnelProtocol::Ngate,
+        };
+        let handle = self.connect.connect_for(protocol).await?;
         let version = handle.appliance_version.clone();
-        self.remember_appliance_version(&version).await;
+        self.remember_appliance_version_for(target, &version).await;
         Ok(version)
+    }
+
+    /// Проверка `Status` именно той VM, которая обслуживает цель.
+    pub async fn appliance_alive_for(&self, target: bottle_core::ipc::ApplianceTarget) -> bool {
+        match target {
+            bottle_core::ipc::ApplianceTarget::Main => self.connect.alive().await,
+            bottle_core::ipc::ApplianceTarget::Ngate => {
+                self.connect.alive_for(TunnelProtocol::Ngate).await
+            }
+        }
     }
 
     /// Выполняет Up как конечный автомат: между запросом Up и Ready может
@@ -1581,8 +1979,15 @@ impl BottleManager {
             .await
             .map_err(|error| format!("аплаенс недоступен: {error}"))?;
         let vm_ip = handle.vm_ip;
-        self.remember_appliance_version(&handle.appliance_version)
-            .await;
+        self.remember_appliance_version_for(
+            if protocol == TunnelProtocol::Ngate {
+                bottle_core::ipc::ApplianceTarget::Ngate
+            } else {
+                bottle_core::ipc::ApplianceTarget::Main
+            },
+            &handle.appliance_version,
+        )
+        .await;
 
         // Up; PORT_BUSY → перевыбор динамических портов (фиксированные
         // бинды сохраняются — их порт изменить нельзя) и повтор ровно
@@ -1680,8 +2085,15 @@ impl BottleManager {
             })
             .unwrap_or(TunnelProtocol::WireGuard);
         let mut handle = self.connect.connect_for(protocol).await?;
-        self.remember_appliance_version(&handle.appliance_version)
-            .await;
+        self.remember_appliance_version_for(
+            if protocol == TunnelProtocol::Ngate {
+                bottle_core::ipc::ApplianceTarget::Ngate
+            } else {
+                bottle_core::ipc::ApplianceTarget::Main
+            },
+            &handle.appliance_version,
+        )
+        .await;
         let request = AgentRequest::Down {
             id: id.to_string(),
             instance,
@@ -2155,6 +2567,8 @@ mod tests {
         /// Счётчик alive-проб демона (`Status` без id) — пин
         /// «не будить WSL без активных бутылок» (M3-бэклог).
         probes: Arc<std::sync::atomic::AtomicUsize>,
+        /// Appliance, принудительно завершённые после неподтверждённого Down.
+        terminations: Arc<Mutex<Vec<TunnelProtocol>>>,
         /// Гейт ответа на `Down`: тест держит лок — агент паркуется
         /// ДО ответа (таймлайн «пользовательский stop между stop и
         /// start восстановления», M3-бэклог).
@@ -2288,7 +2702,14 @@ mod tests {
             self.journal.drop_everything();
         }
 
-        /// Воскрешает агента: свежий реестр (REST-арт VM).
+        /// Разрывает только control-канал: VPN-процессы, релеи и реестр
+        /// бутылок остаются живы (краткий сбой связи без рестарта VM).
+        fn suspend_control(&self) {
+            self.alive.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// Восстанавливает control-канал агента. После `kill` реестр остаётся
+        /// пустым (рестарт VM), после `suspend_control` — сохраняет живые Up.
         fn resurrect(&self) {
             self.alive.store(true, std::sync::atomic::Ordering::SeqCst);
         }
@@ -2334,6 +2755,11 @@ mod tests {
                 Ok(mut handle) => handle.alive().await,
                 Err(_) => false,
             }
+        }
+
+        async fn terminate_for(&self, protocol: TunnelProtocol) -> Result<(), DaemonError> {
+            self.journal.terminations.lock().unwrap().push(protocol);
+            Ok(())
         }
     }
 
@@ -3712,6 +4138,11 @@ mod tests {
         let manager = manager_with(&registry, tmp.path(), fake);
         manager.start("office-a").await.expect("бутылка поднята");
         let daemon = crate::test_daemon(tmp.path(), "tok", Some(manager));
+        daemon
+            .registry
+            .write()
+            .expect("реестр")
+            .upsert(full_profile_of(&env_profile("office-a", "wg.conf"), None));
 
         let reply = crate::pipe::dispatch(
             &daemon,
@@ -4098,6 +4529,10 @@ mod tests {
             Duration::from_secs(60),
             "дальше — 60 с"
         );
+        assert_eq!(timing.tunnel_backoff(0), Duration::from_secs(15));
+        assert_eq!(timing.tunnel_backoff(1), Duration::from_secs(30));
+        assert_eq!(timing.tunnel_backoff(2), Duration::from_secs(60));
+        assert_eq!(timing.tunnel_backoff(700), Duration::from_secs(60));
     }
 
     /// (а-env, б) Таймлайн живучести: агент умер → env-бутылка `Degraded`
@@ -4112,6 +4547,7 @@ mod tests {
         let fake = FakeAgent::spawn(UpBehavior::Ready).await;
         let no_backoff = ResilienceTiming {
             reconnect_backoff: vec![Duration::from_millis(0)],
+            tunnel_restart_backoff: vec![Duration::from_millis(0)],
         };
         let manager = manager_with_timing(&registry, data.path(), fake.clone(), no_backoff);
         let shutdown = tokio_util::sync::CancellationToken::new();
@@ -4191,6 +4627,61 @@ mod tests {
             "повторных Up при живом агенте нет"
         );
         shutdown.cancel();
+    }
+
+    /// Краткий сбой только control-канала не является смертью VPN. После
+    /// возвращения агента его `Status = up` — источник истины: демон принимает
+    /// живой туннель, а не превращает ответ ALREADY_UP на лишний повторный
+    /// запуск в ложный Failed. Порты и relay-задачи остаются прежними.
+    #[tokio::test]
+    async fn agent_control_recovery_adopts_live_tunnel_without_restart() {
+        let data = tempfile::tempdir().unwrap();
+        let registry = registry_with(&env_profile("office-a", "wg.conf"));
+        let fake = FakeAgent::spawn(UpBehavior::Ready).await;
+        let manager = manager_with_timing(
+            &registry,
+            data.path(),
+            fake.clone(),
+            ResilienceTiming {
+                reconnect_backoff: vec![Duration::ZERO],
+                tunnel_restart_backoff: vec![Duration::ZERO],
+            },
+        );
+        manager.start("office-a").await.expect("поднята");
+        let first = runtime_of(&manager, "office-a").await;
+
+        fake.suspend_control();
+        manager.health_pass().await;
+        let degraded = runtime_of(&manager, "office-a").await;
+        assert!(is_degraded_by_agent(&degraded.state));
+        assert_eq!(degraded.socks5, first.socks5);
+
+        fake.resurrect();
+        manager.health_pass().await;
+
+        let restored = runtime_of(&manager, "office-a").await;
+        assert!(is_up(&restored.state), "{:?}", restored.state);
+        assert_eq!(restored.socks5, first.socks5, "SOCKS5-порт сохранён");
+        assert_eq!(restored.forwards, first.forwards, "пробросы сохранены");
+        assert_eq!(fake.journal.ups().len(), 1, "повторного Up не было");
+        assert!(fake.journal.downs().is_empty(), "живой туннель не гасили");
+        assert!(!manager
+            .health
+            .lock()
+            .await
+            .tunnel_recoveries
+            .contains_key("office-a"));
+
+        let mut sock = TcpStream::connect(("127.0.0.1", restored.socks5.unwrap()))
+            .await
+            .expect("прежний SOCKS5-слушатель продолжает принимать соединения");
+        sock.write_all(b"\x05\x01\x00").await.expect("greeting");
+        let mut method = [0u8; 2];
+        tokio::time::timeout(Duration::from_secs(5), sock.read_exact(&mut method))
+            .await
+            .expect("прежний relay не должен зависать")
+            .expect("выбор метода");
+        assert_eq!(&method, b"\x05\x00");
     }
 
     /// Деградация не трогает host-часть и не требует бэкоффа при живом
@@ -4295,10 +4786,40 @@ mod tests {
         fake.journal.kill_tunnel("office-a");
 
         manager.health_pass().await;
+        assert_eq!(
+            fake.journal.ups().len(),
+            1,
+            "первая проба только подозрение"
+        );
+        manager.health_pass().await;
 
         assert!(is_up(&runtime_of(&manager, "office-a").await.state));
         assert!(manager.health.lock().await.agent_up);
         assert_eq!(fake.journal.ups().len(), 2, "один восстановительный Up");
+    }
+
+    #[tokio::test]
+    async fn single_failed_tunnel_probe_does_not_restart_bottle() {
+        let data = tempfile::tempdir().unwrap();
+        let registry = registry_with(&env_profile("office-a", "wg.conf"));
+        let fake = FakeAgent::spawn(UpBehavior::Ready).await;
+        let manager = manager_with(&registry, data.path(), fake.clone());
+        manager.start("office-a").await.expect("поднята");
+        fake.journal.kill_tunnel("office-a");
+
+        manager.health_pass().await;
+        fake.journal.dead_tunnels.lock().unwrap().remove("office-a");
+        manager.health_pass().await;
+
+        assert!(matches!(
+            runtime_of(&manager, "office-a").await.state,
+            BottleState::Up
+        ));
+        assert_eq!(
+            fake.journal.ups().len(),
+            1,
+            "одиночный down, за которым следует up, не запускает восстановление"
+        );
     }
 
     #[tokio::test]
@@ -4314,6 +4835,7 @@ mod tests {
         manager.start("office-a").await.expect("поднята");
         fake.journal.kill_tunnel("office-a");
 
+        manager.health_pass().await;
         manager.health_pass().await;
 
         let state = runtime_of(&manager, "office-a").await.state;
@@ -4340,6 +4862,7 @@ mod tests {
             fake.clone(),
             ResilienceTiming {
                 reconnect_backoff: vec![Duration::ZERO],
+                tunnel_restart_backoff: vec![Duration::ZERO],
             },
         );
         manager.start("office-a").await.expect("поднята");
@@ -4384,11 +4907,171 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn repeated_tunnel_death_waits_for_bottle_backoff_before_third_up() {
+        let data = tempfile::tempdir().unwrap();
+        let registry = registry_with(&env_profile("office-a", "wg.conf"));
+        let fake = FakeAgent::spawn(UpBehavior::Ready).await;
+        let manager = manager_with_timing(
+            &registry,
+            data.path(),
+            fake.clone(),
+            ResilienceTiming {
+                reconnect_backoff: vec![Duration::ZERO],
+                tunnel_restart_backoff: vec![Duration::from_secs(60)],
+            },
+        );
+        manager.start("office-a").await.expect("поднята");
+
+        fake.journal.kill_tunnel("office-a");
+        manager.health_pass().await;
+        manager.health_pass().await;
+        assert_eq!(fake.journal.ups().len(), 2, "первый restart немедленный");
+
+        fake.journal.kill_tunnel("office-a");
+        manager.health_pass().await;
+        manager.health_pass().await;
+        assert_eq!(
+            fake.journal.ups().len(),
+            2,
+            "повторный постоянный сбой не запускает третий Up сразу"
+        );
+        assert!(matches!(
+            runtime_of(&manager, "office-a").await.state,
+            BottleState::Degraded { .. }
+        ));
+
+        manager
+            .health
+            .lock()
+            .await
+            .tunnel_recoveries
+            .get_mut("office-a")
+            .expect("расписание бутылки")
+            .next_attempt = Some(tokio::time::Instant::now());
+        manager.health_pass().await;
+
+        assert!(is_up(&runtime_of(&manager, "office-a").await.state));
+        assert_eq!(
+            fake.journal.ups().len(),
+            3,
+            "после истечения backoff выполняется ровно один отложенный Up"
+        );
+    }
+
+    #[tokio::test]
+    async fn health_pass_does_not_probe_appliance_while_bottle_is_starting() {
+        let data = tempfile::tempdir().unwrap();
+        let registry = registry_with(&env_profile("office-a", "wg.conf"));
+        let fake = FakeAgent::spawn(UpBehavior::Ready).await;
+        let manager = manager_with(&registry, data.path(), fake.clone());
+        manager.runtime.lock().await.insert(
+            "office-a".to_string(),
+            Runtime {
+                state: BottleState::Starting,
+                generation: 1,
+                health_degraded: false,
+                listeners: None,
+                tasks: JoinSet::new(),
+            },
+        );
+
+        manager.health_pass().await;
+
+        assert_eq!(
+            fake.journal.probes(),
+            0,
+            "ожидание Up не должно превращаться в ложную смерть appliance"
+        );
+        assert!(matches!(
+            runtime_of(&manager, "office-a").await.state,
+            BottleState::Starting
+        ));
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_inflight_start_and_blocks_recovery_and_new_starts() {
+        let data = tempfile::tempdir().unwrap();
+        let registry = registry_with(&env_profile("office-a", "wg.conf"));
+        let fake = FakeAgent::spawn(UpBehavior::DelayedFirstUp(Duration::from_millis(80))).await;
+        let manager = manager_with(&registry, data.path(), fake.clone());
+
+        let starting = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            async move { manager.start("office-a").await }
+        });
+        for _ in 0..100 {
+            if !fake.journal.ups().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(fake.journal.ups().len(), 1, "отложенный Up начался");
+
+        let stopping = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            async move { manager.shutdown().await }
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(!starting.is_finished(), "Up всё ещё выполняется");
+        assert!(
+            !stopping.is_finished(),
+            "shutdown обязан ждать in-flight start, а не снять пустой runtime"
+        );
+
+        assert!(matches!(
+            starting.await.unwrap().unwrap(),
+            CliReply::Started { .. }
+        ));
+        assert!(stopping.await.unwrap().is_empty());
+        assert_eq!(
+            fake.journal.downs().len(),
+            1,
+            "завершённый Up затем остановлен"
+        );
+
+        manager.health_pass().await;
+        let rejected = manager.start("office-a").await.unwrap();
+        assert!(
+            matches!(rejected, CliReply::Error { message } if message.contains("демон останавливается"))
+        );
+        assert_eq!(fake.journal.ups().len(), 1, "после shutdown новых Up нет");
+        assert!(manager.shutdown().await.is_empty());
+        assert_eq!(
+            fake.journal.downs().len(),
+            1,
+            "повторный shutdown не отправляет лишний Down"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_terminates_appliance_when_down_is_unconfirmed() {
+        let data = tempfile::tempdir().unwrap();
+        let registry = registry_with(&env_profile("office-a", "wg.conf"));
+        let fake = FakeAgent::spawn(UpBehavior::Ready).await;
+        let manager = manager_with(&registry, data.path(), fake.clone());
+        manager.start("office-a").await.expect("бутылка поднята");
+        fake.kill();
+
+        let failed = manager.shutdown().await;
+
+        assert!(failed.is_empty(), "принудительный terminate подтверждён");
+        assert_eq!(
+            fake.journal.terminations.lock().unwrap().as_slice(),
+            [TunnelProtocol::WireGuard]
+        );
+        assert!(
+            manager.status().await.iter().all(|b| b.id != "office-a"),
+            "остановленная бутылка отсутствует в активном runtime"
+        );
+    }
+
     #[derive(Default)]
     struct ProbeConnector {
         main_up: std::sync::atomic::AtomicBool,
         ngate_up: std::sync::atomic::AtomicBool,
         protocols: Mutex<Vec<TunnelProtocol>>,
+        status_protocols: Mutex<Vec<TunnelProtocol>>,
     }
 
     #[async_trait]
@@ -4411,6 +5094,28 @@ mod tests {
                 &self.main_up
             };
             up.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        async fn tunnel_states_for(
+            &self,
+            protocol: TunnelProtocol,
+        ) -> Result<Vec<BottleStatusInfo>, DaemonError> {
+            self.status_protocols.lock().unwrap().push(protocol);
+            if !self.alive_for(protocol).await {
+                return Err(DaemonError::Appliance(format!(
+                    "апплайенс {protocol:?} недоступен в health-тесте"
+                )));
+            }
+            Ok(vec![BottleStatusInfo {
+                id: if protocol == TunnelProtocol::Ngate {
+                    "office-ngate"
+                } else {
+                    "office-a"
+                }
+                .to_string(),
+                state: "up".to_string(),
+                detail: None,
+            }])
         }
     }
 
@@ -4449,7 +5154,7 @@ mod tests {
             );
         }
 
-        assert!(manager.active_appliances_alive().await);
+        assert!(manager.probe_active_appliances().await.all_alive());
         assert_eq!(
             connector.protocols.lock().unwrap().as_slice(),
             [TunnelProtocol::WireGuard, TunnelProtocol::Ngate]
@@ -4458,14 +5163,126 @@ mod tests {
         connector
             .ngate_up
             .store(false, std::sync::atomic::Ordering::SeqCst);
-        assert!(!manager.active_appliances_alive().await);
+        assert!(!manager.probe_active_appliances().await.all_alive());
         connector
             .ngate_up
             .store(true, std::sync::atomic::Ordering::SeqCst);
         connector
             .main_up
             .store(false, std::sync::atomic::Ordering::SeqCst);
-        assert!(!manager.active_appliances_alive().await);
+        assert!(!manager.probe_active_appliances().await.all_alive());
+    }
+
+    #[tokio::test]
+    async fn ngate_outage_does_not_degrade_or_restart_main_bottle() {
+        let data = tempfile::tempdir().unwrap();
+        let registry = registry_with(&env_profile("office-a", "wg.conf"));
+        let mut ngate = env_profile("office-ngate", "console_client.ini");
+        ngate.vpn = VpnConfig::Env {
+            protocol: TunnelProtocol::Ngate,
+            config: "console_client.ini".to_string(),
+            otp: false,
+        };
+        registry
+            .write()
+            .unwrap()
+            .upsert(full_profile_of(&ngate, None));
+        let connector = Arc::new(ProbeConnector::default());
+        connector
+            .main_up
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        connector
+            .ngate_up
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let manager = BottleManager::new(registry, data.path().to_path_buf(), connector);
+        for id in ["office-a", "office-ngate"] {
+            manager.runtime.lock().await.insert(
+                id.to_string(),
+                Runtime {
+                    state: BottleState::Up,
+                    generation: 1,
+                    health_degraded: false,
+                    listeners: None,
+                    tasks: JoinSet::new(),
+                },
+            );
+        }
+
+        manager.health_pass().await;
+
+        let runtime = manager.runtime.lock().await;
+        let main = runtime
+            .get("office-a")
+            .expect("Main-бутылка осталась в runtime");
+        assert!(matches!(&main.state, BottleState::Up));
+        assert!(!main.health_degraded);
+        let ngate = runtime
+            .get("office-ngate")
+            .expect("NGate-бутылка осталась в runtime");
+        assert!(matches!(&ngate.state, BottleState::Degraded { .. }));
+        assert!(ngate.health_degraded);
+    }
+
+    #[tokio::test]
+    async fn returned_ngate_recovers_while_main_is_still_down() {
+        let data = tempfile::tempdir().unwrap();
+        let registry = registry_with(&env_profile("office-a", "wg.conf"));
+        let mut ngate = env_profile("office-ngate", "console_client.ini");
+        ngate.vpn = VpnConfig::Env {
+            protocol: TunnelProtocol::Ngate,
+            config: "console_client.ini".to_string(),
+            otp: false,
+        };
+        registry
+            .write()
+            .unwrap()
+            .upsert(full_profile_of(&ngate, None));
+        let connector = Arc::new(ProbeConnector::default());
+        connector
+            .main_up
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        connector
+            .ngate_up
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut manager =
+            BottleManager::new(registry, data.path().to_path_buf(), connector.clone());
+        manager.resilience.reconnect_backoff = vec![Duration::ZERO];
+        for id in ["office-a", "office-ngate"] {
+            manager.runtime.lock().await.insert(
+                id.to_string(),
+                Runtime {
+                    state: BottleState::Up,
+                    generation: 1,
+                    health_degraded: false,
+                    listeners: None,
+                    tasks: JoinSet::new(),
+                },
+            );
+        }
+        manager.health_pass().await;
+        assert!(manager.runtime.lock().await["office-ngate"].health_degraded);
+
+        connector
+            .main_up
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        connector
+            .ngate_up
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        manager.health_pass().await;
+
+        let runtime = manager.runtime.lock().await;
+        assert!(matches!(runtime["office-ngate"].state, BottleState::Up));
+        assert!(!runtime["office-ngate"].health_degraded);
+        assert!(runtime["office-a"].health_degraded);
+        drop(runtime);
+        assert!(
+            connector
+                .status_protocols
+                .lock()
+                .unwrap()
+                .contains(&TunnelProtocol::Ngate),
+            "вернувшийся NGate должен опрашиваться независимо от Main"
+        );
     }
 
     struct UnusedWsl;

@@ -6,7 +6,18 @@
 // зашифрованного хранилища; старт/стоп идут через DaemonClient.
 
 import { gui, isDaemonDown, setBottlesChangedListener } from "./backend";
-import type { DaemonEventWire, EventWire, RuntimeState } from "./ipc";
+import type {
+  ApplianceInspectionWire,
+  ApplianceTarget,
+  DaemonEventWire,
+  EventWire,
+  RuntimeState,
+} from "./ipc";
+import {
+  mountApplianceProgress,
+  showApplianceProgress,
+  type ApplianceProgressHandle,
+} from "./appliance-progress";
 import {
   mergeListStatus,
   renderBottleGrid,
@@ -145,6 +156,9 @@ let daemonDown = true;
 
 /** Один запуск демона на весь GUI: автозапуск, кнопка и remedy делят операцию. */
 let daemonStart: Promise<void> | null = null;
+
+/** Одно подтверждение и один Shutdown независимо от повторных кликов. */
+let daemonStop: Promise<void> | null = null;
 
 /** Одно обновление апплаенса на весь GUI: старт/диагностика/кнопка делят операцию. */
 let applianceUpgrade: Promise<void> | null = null;
@@ -379,11 +393,10 @@ export async function performBottleAction(
         if (!isApplianceIncompatible(message)) {
           throw error;
         }
-        await updateApplianceAndRestore(
-          false,
-          activeBottleIds().filter((activeId) => activeId !== id),
-          true,
-        );
+        const updated = await ensureApplianceCompatible();
+        if (!updated) {
+          return;
+        }
         await gui().startBottle(id);
       }
     } else {
@@ -575,21 +588,30 @@ async function startDaemon(): Promise<void> {
 }
 
 /** «Остановить демона»: Shutdown — бутылки останавливаются, демон гаснет. */
-export async function onDaemonStop(): Promise<void> {
-  if (
-    !confirmAction(
-      "Остановить все бутылки и завершить демона? " +
-        "Запустить его снова можно кнопкой «Запустить демона».",
-    )
-  ) {
-    return;
+export function onDaemonStop(): Promise<void> {
+  if (daemonStop !== null) {
+    return daemonStop;
   }
-  try {
-    await gui().stopDaemon();
-    showToast("Демон останавливается", "success");
-  } catch (error) {
-    showToast(error instanceof Error ? error.message : String(error));
-  }
+  daemonStop = (async () => {
+    if (
+      !confirmAction(
+        "Остановить все бутылки и завершить демона? " +
+          "Запустить его снова можно кнопкой «Запустить демона».",
+      )
+    ) {
+      return;
+    }
+    try {
+      await gui().stopDaemon();
+      handleDaemonDisconnected();
+      showToast("Демон остановлен; бутылки и пробросы остановлены", "success");
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : String(error));
+    }
+  })().finally(() => {
+    daemonStop = null;
+  });
+  return daemonStop;
 }
 
 /** Переключение экранов: активный таб + видимость секций. */
@@ -699,102 +721,250 @@ export function setConfirmAction(fn: (message: string) => boolean): void {
 
 /**
  * «Обновить аплаенс» / «Сбросить аплаенс»: служебные команды демона.
+ * Текстовая проверка остаётся только резервным триггером при ручном старте.
  */
 function isApplianceIncompatible(message: string): boolean {
   return message.toLowerCase().includes("апплайенс несовместим");
 }
 
-/**
- * Остановка своих бутылок → переимпорт → doctor → восстановление активных.
- * Повторные вызовы присоединяются к текущей операции, а не сносят WSL повторно.
- */
-async function updateApplianceAndRestore(
-  force: boolean,
-  restartIds: string[],
-  automatic: boolean,
-): Promise<void> {
+function applianceTitle(target: ApplianceTarget): string {
+  return target === "Main" ? "основной апплайенс" : "апплайенс NGate";
+}
+
+function targetForBottle(id: string): ApplianceTarget {
+  const profile = profilesCache.find((row) => row.id === id);
+  return profile?.protocol === "ngate" ? "Ngate" : "Main";
+}
+
+function activeForTarget(target: ApplianceTarget, all = false): string[] {
+  return activeBottleIds().filter((id) => all || targetForBottle(id) === target);
+}
+
+function requiresManualStart(id: string): boolean {
+  return profilesCache.find((row) => row.id === id)?.otp === true;
+}
+
+/** Общий single-flight GUI; демон дополнительно сериализует WSL-операции. */
+async function runApplianceOperation(operation: () => Promise<void>): Promise<boolean> {
   if (applianceUpgrade !== null) {
-    return applianceUpgrade;
+    try {
+      await applianceUpgrade;
+      return true;
+    } catch {
+      return false;
+    }
   }
-  const ids = [...new Set(restartIds)];
-  const task = (async () => {
-    showToast(
-      automatic
-        ? "Апплаенс несовместим. Останавливаю бутылки для автоматического обновления…"
-        : "Останавливаю бутылки и обновляю апплаенс…",
-      "success",
-      [],
-      true,
-    );
-    for (const id of ids) {
-      pendingActions.set(id, "stop");
-      renderAll(rowsCache);
-      try {
-        await gui().stopBottle(id);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        throw new Error(`не удалось остановить бутылку ${id}: ${message}`);
-      } finally {
-        pendingActions.delete(id);
-        renderAll(rowsCache);
-      }
-    }
-
-    showToast("Переустанавливаю апплаенс Погребка…", "success", [], true);
-    const upgraded = await gui().upgradeAppliance(force);
-    const version = upgraded.previous !== null
-      ? `${upgraded.previous} → ${upgraded.current}`
-      : upgraded.current;
-    showToast(
-      `Апплаенс обновлён: ${version}. Проверяю соединение…`,
-      "success",
-      [],
-      true,
-    );
-    const checks = await gui().doctor();
-    renderDoctorChecks(checks);
-    if (checks.some((item) => isApplianceIncompatible(item.detail))) {
-      throw new Error("после обновления апплаенс всё ещё несовместим");
-    }
-    await refreshBottles();
-
-    for (const id of ids) {
-      pendingActions.set(id, "start");
-      renderAll(rowsCache);
-      try {
-        await gui().startBottle(id);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        showToast(
-          `Апплаенс обновлён, но бутылка ${id} не запустилась: ${message}`,
-          "error",
-          remediesForText(message, id),
-        );
-      } finally {
-        pendingActions.delete(id);
-        renderAll(rowsCache);
-      }
-    }
-    showToast(`Апплаенс обновлён: ${version}`, "success");
-  })();
+  const task = operation();
   applianceUpgrade = task;
   try {
     await task;
+    return true;
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : String(error));
+    return false;
   } finally {
-    applianceUpgrade = null;
+    if (applianceUpgrade === task) {
+      applianceUpgrade = null;
+    }
   }
 }
 
-/** Автообновление только при фактической несовместимости, не при каждом старте. */
-async function ensureApplianceCompatible(): Promise<void> {
-  try {
-    const checks = await gui().doctor();
-    if (checks.some((item) => isApplianceIncompatible(item.detail))) {
-      await updateApplianceAndRestore(false, activeBottleIds(), true);
+/**
+ * Независимое обновление целей: остановка → переимпорт → handshake/Status →
+ * восстановление. Процент меняется только после фактических переходов этапов.
+ */
+async function updateAppliancesAndRestore(
+  force: boolean,
+  inspections: ApplianceInspectionWire[],
+  progress: ApplianceProgressHandle,
+): Promise<void> {
+  progress.setInspections(inspections);
+  const targets = force
+    ? (["Main"] as ApplianceTarget[])
+    : inspections
+        .filter((item) => item.status === "Outdated" || item.status === "Incompatible")
+        .map((item) => item.target);
+  const failures = inspections
+    .filter((item) => item.status === "ProbeFailed")
+    .map((item) => item.detail ?? `не удалось проверить ${applianceTitle(item.target)}`);
+  let manualStarts = 0;
+  const segment = 90 / Math.max(1, targets.length);
+
+  for (const [index, target] of targets.entries()) {
+    const base = 5 + index * segment;
+    const ids = activeForTarget(target, force);
+    const stopped: string[] = [];
+    let importStarted = false;
+    progress.target(target, "active", "Останавливаю зависимые бутылки");
+    progress.stage(base, `Подготавливаю ${applianceTitle(target)}…`);
+    try {
+      for (const id of ids) {
+        pendingActions.set(id, "stop");
+        renderAll(rowsCache);
+        try {
+          await gui().stopBottle(id);
+          stopped.push(id);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          throw new Error(`не удалось остановить бутылку ${id}: ${message}`);
+        } finally {
+          pendingActions.delete(id);
+          renderAll(rowsCache);
+        }
+      }
+
+      progress.target(target, "active", "Импортирую новый rootfs");
+      progress.stage(
+        base + segment * 0.2,
+        `Обновляю ${applianceTitle(target)}. Это может занять несколько минут…`,
+      );
+      importStarted = true;
+      await gui().upgradeAppliance(force, target);
+
+      progress.target(target, "active", "Проверяю версию и соединение");
+      progress.stage(base + segment * 0.7, `Проверяю ${applianceTitle(target)}…`);
+      const checks = await gui().inspectAppliances();
+      const verified = checks.find((item) => item.target === target);
+      if (verified?.status !== "Compatible") {
+        throw new Error(
+          verified?.detail ?? `после обновления ${applianceTitle(target)} всё ещё несовместим`,
+        );
+      }
+
+      progress.target(target, "active", "Восстанавливаю бутылки");
+      progress.stage(base + segment * 0.85, "Восстанавливаю бутылки, работавшие до обновления…");
+      await refreshBottles();
+      let targetNeedsManual = false;
+      for (const id of ids) {
+        if (requiresManualStart(id)) {
+          targetNeedsManual = true;
+          manualStarts += 1;
+          continue;
+        }
+        pendingActions.set(id, "start");
+        renderAll(rowsCache);
+        try {
+          await gui().startBottle(id);
+        } catch (error) {
+          targetNeedsManual = true;
+          manualStarts += 1;
+          const message = error instanceof Error ? error.message : String(error);
+          showToast(
+            `Апплайенс обновлён, но бутылка ${id} не запустилась: ${message}`,
+            "error",
+            remediesForText(message, id),
+          );
+        } finally {
+          pendingActions.delete(id);
+          renderAll(rowsCache);
+        }
+      }
+      progress.target(
+        target,
+        targetNeedsManual ? "manual" : "done",
+        targetNeedsManual
+          ? "Обновлён; часть бутылок нужно запустить вручную"
+          : "Обновлён и проверен",
+      );
+      progress.stage(base + segment, `${applianceTitle(target)} обновлён`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      failures.push(`${applianceTitle(target)}: ${message}`);
+      progress.target(target, "error", message);
+      // Если unregister ещё не начинался, старый appliance остался на месте:
+      // возвращаем уже остановленные бутылки в исходное состояние.
+      if (!importStarted) {
+        for (const id of stopped) {
+          if (requiresManualStart(id)) {
+            continue;
+          }
+          try {
+            await gui().startBottle(id);
+          } catch (restoreError) {
+            const detail = restoreError instanceof Error
+              ? restoreError.message
+              : String(restoreError);
+            showToast(`Не удалось восстановить бутылку ${id}: ${detail}`);
+          }
+        }
+      }
+    } finally {
+      for (const id of ids) {
+        pendingActions.delete(id);
+      }
+      renderAll(rowsCache);
     }
-  } catch (error) {
-    showToast(error instanceof Error ? error.message : String(error));
   }
+
+  await gui().doctor().then(renderDoctorChecks).catch(() => undefined);
+  if (failures.length > 0) {
+    const message = failures.join("\n");
+    progress.finish({
+      error: message,
+      retry: () => {
+        void ensureApplianceCompatible(true);
+      },
+    });
+    throw new Error(message);
+  }
+
+  progress.finish({
+    message: manualStarts > 0
+      ? "Апплайенсы обновлены; часть бутылок ждёт ручного запуска"
+      : "Все апплайенсы обновлены и проверены",
+  });
+  showToast(
+    manualStarts > 0
+      ? `Апплайенсы обновлены. Запустите вручную бутылок: ${manualStarts}`
+      : "Апплайенсы обновлены и проверены",
+    "success",
+  );
+}
+
+/** Автосверка при daemonConnect; ручной вызов дополнительно сообщает о no-op. */
+async function ensureApplianceCompatible(manual = false): Promise<boolean> {
+  return runApplianceOperation(async () => {
+    // Фоновая проверка невидима, пока не доказана необходимость обновления.
+    // Ручная проверка показывает этапы сразу, включая ошибку и no-op.
+    let progress = manual ? showApplianceProgress() : null;
+    let inspections: ApplianceInspectionWire[];
+    try {
+      inspections = await gui().inspectAppliances();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      progress?.finish({
+        error: message,
+        retry: () => {
+          void ensureApplianceCompatible(true);
+        },
+      });
+      throw error;
+    }
+    const needsUpdate = inspections.some(
+      (item) => item.status === "Outdated" || item.status === "Incompatible",
+    );
+    if (!needsUpdate) {
+      const failed = inspections.find((item) => item.status === "ProbeFailed");
+      if (failed !== undefined) {
+        const message = failed.detail ?? `не удалось проверить ${applianceTitle(failed.target)}`;
+        progress?.setInspections(inspections);
+        progress?.finish({
+          error: message,
+          retry: () => {
+            void ensureApplianceCompatible(true);
+          },
+        });
+        throw new Error(message);
+      }
+      progress?.dismiss();
+      if (manual) {
+        showToast("Оба апплайенса актуальны", "success");
+      }
+      return;
+    }
+    progress ??= showApplianceProgress();
+    await updateAppliancesAndRestore(false, inspections, progress);
+  });
 }
 
 async function onApplianceUpgrade(force: boolean): Promise<void> {
@@ -802,17 +972,28 @@ async function onApplianceUpgrade(force: boolean): Promise<void> {
     force &&
     !confirmAction(
       "Сброс аплаенса остановит все бутылки, перезапустит WSL " +
-        "(все его дистрибутивы) и переустановит аплаенс с нуля. Продолжить?",
+        "(все его дистрибутивы) и переустановит основной апплайенс с нуля. Продолжить?",
     )
   ) {
     return;
   }
-  try {
-    await updateApplianceAndRestore(force, activeBottleIds(), false);
-  } catch (error) {
-    showToast(error instanceof Error ? error.message : String(error));
+  if (!force) {
+    await ensureApplianceCompatible(true);
     await loadDoctor().catch(() => undefined);
+    return;
   }
+  await runApplianceOperation(async () => {
+    const inspections: ApplianceInspectionWire[] = [{
+      target: "Main",
+      status: "Incompatible",
+      current_version: null,
+      required_version: null,
+      detail: null,
+    }];
+    const progress = showApplianceProgress(inspections);
+    await updateAppliancesAndRestore(true, inspections, progress);
+  });
+  await loadDoctor().catch(() => undefined);
 }
 
 /** Экспорт переносимого файла: предупреждаем, что встроенные ключи сохраняются. */
@@ -891,6 +1072,7 @@ function openEditorWindow(id: string | null, state: string | null): void {
  */
 export function mountApp(options?: { once?: boolean }): { noop: boolean } {
   mountOtpDialog();
+  mountApplianceProgress();
   for (const tab of document.querySelectorAll<HTMLButtonElement>(".tab")) {
     tab.addEventListener("click", () => {
       switchScreen(tab.dataset.screen ?? "env");

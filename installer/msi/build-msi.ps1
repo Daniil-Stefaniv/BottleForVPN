@@ -3,7 +3,7 @@
 # Формирует artifacts/Pogrebok-<version>-win-x64.msi + SHA256.
 # Версия — из [workspace.package].version (cargo metadata); требует
 # собранных release-бинарников (cargo build --release -p daemon -p cli
-# -p svc) и rootfs-артефакта appliance-build.
+# -p svc), основного rootfs-артефакта appliance-build и отдельного NGate rootfs.
 # В MSI встраивается подписанный Microsoft WebView2 Bootstrapper: скачивается
 # автоматически либо принимается через -WebView2BootstrapperPath.
 #
@@ -17,6 +17,9 @@ param(
     # GUI (M4): путь к pogrebok-gui.exe (артефакт джобы gui-build).
     [Parameter(Mandatory = $true)]
     [string]$GuiExePath,
+
+    # Обязательный rootfs NGate; по умолчанию ищется рядом с основным.
+    [string]$NGateRootfsPath = "",
 
     # Готовый официальный Evergreen Bootstrapper для офлайн-сборки MSI.
     # По умолчанию скачивается с постоянной ссылки Microsoft и проверяется
@@ -33,6 +36,13 @@ if (-not (Test-Path $RootfsPath)) {
 }
 if (-not (Test-Path $GuiExePath)) {
     throw "pogrebok-gui.exe не найден: $GuiExePath (артефакт gui-build обязателен)"
+}
+if ([string]::IsNullOrWhiteSpace($NGateRootfsPath)) {
+    $rootfsFullPath = (Resolve-Path -LiteralPath $RootfsPath).Path
+    $NGateRootfsPath = Join-Path (Split-Path -Parent $rootfsFullPath) "pogrebok-ngate-rootfs.tar.gz"
+}
+if (-not (Test-Path $NGateRootfsPath -PathType Leaf)) {
+    throw "NGate rootfs не найден: $NGateRootfsPath. Полный MSI обязан включать pogrebok-ngate-rootfs.tar.gz"
 }
 
 if ([string]::IsNullOrWhiteSpace($WebView2BootstrapperPath)) {
@@ -96,6 +106,7 @@ if (-not (Test-Path "target/release/pogrebok.exe")) {
 
 $buildDir = (Resolve-Path "target/release/").Path + [System.IO.Path]::DirectorySeparatorChar
 $rootfs = (Resolve-Path $RootfsPath).Path
+$ngateRootfs = (Resolve-Path $NGateRootfsPath).Path
 $guiExe = (Resolve-Path $GuiExePath).Path
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
@@ -108,6 +119,7 @@ wix build `
     -d "ProductVersion=$version" `
     -d "BuildDir=$buildDir" `
     -d "RootfsPath=$rootfs" `
+    -d "NGateRootfsPath=$ngateRootfs" `
     -d "GuiExePath=$guiExe" `
     -d "WebView2BootstrapperPath=$webView2FullPath" `
     -o $msi `

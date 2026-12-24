@@ -35,6 +35,8 @@ pub struct BottleListRow {
     pub protocol: Option<String>,
     /// Сохранены ли логин/пароль в хранилище.
     pub has_credentials: bool,
+    /// Требуется ли фактический интерактивный OTP при запуске.
+    pub otp: bool,
 }
 
 /// Мутация отдельных RDP-кредов в той же транзакции, что и профиль.
@@ -74,14 +76,17 @@ impl Vault {
                 row.map_err(|e| format!("битая строка bottles: {e}"))?;
             let vpn: VpnConfig = serde_json::from_str(&vpn_json)
                 .map_err(|e| format!("битый vpn_json бутылки {id}: {e}"))?;
-            let protocol = match &vpn {
-                VpnConfig::Env { protocol, .. } => Some(
-                    serde_json::to_value(protocol)
-                        .ok()
-                        .and_then(|v| v.as_str().map(str::to_string))
-                        .unwrap_or_default(),
+            let (protocol, otp) = match &vpn {
+                VpnConfig::Env { protocol, otp, .. } => (
+                    Some(
+                        serde_json::to_value(protocol)
+                            .ok()
+                            .and_then(|v| v.as_str().map(str::to_string))
+                            .unwrap_or_default(),
+                    ),
+                    *otp,
                 ),
-                VpnConfig::Host { .. } => None,
+                VpnConfig::Host { .. } => (None, false),
             };
             out.push(BottleListRow {
                 id,
@@ -89,6 +94,7 @@ impl Vault {
                 kind: parse_kind(&kind)?,
                 protocol,
                 has_credentials: creds > 0,
+                otp,
             });
         }
         Ok(out)
@@ -521,7 +527,7 @@ mod tests {
         openvpn.profile.vpn = VpnConfig::Env {
             protocol: TunnelProtocol::OpenVpn,
             config: "client-b.ovpn".to_string(),
-            otp: false,
+            otp: true,
         };
         openvpn.credentials = None;
         vault.create_bottle(&openvpn).unwrap();
@@ -531,10 +537,13 @@ mod tests {
         let by_id = |id: &str| rows.iter().find(|r| r.id == id).unwrap();
         assert_eq!(by_id("office-a").protocol.as_deref(), Some("wireguard"));
         assert!(by_id("office-a").has_credentials);
+        assert!(!by_id("office-a").otp);
         assert_eq!(by_id("client-b").protocol.as_deref(), Some("openvpn"));
         assert!(!by_id("client-b").has_credentials);
+        assert!(by_id("client-b").otp);
         assert_eq!(by_id("corp").protocol, None);
         assert!(!by_id("corp").has_credentials);
+        assert!(!by_id("corp").otp);
     }
 
     /// Дубль id — понятная ошибка, существующая запись не тронута

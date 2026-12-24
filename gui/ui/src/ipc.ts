@@ -67,6 +67,8 @@ export interface BottleListRowWire {
   has_credentials: boolean;
   /** Из БД всегда null (состояние приходит событиями демона). */
   state?: string | null;
+  /** Интерактивный OTP: после обновления запускает только пользователь. */
+  otp?: boolean;
 }
 
 export interface ForwardPort {
@@ -182,6 +184,22 @@ export interface CheckItem {
 export interface ApplianceUpgradeWire {
   previous: string | null;
   current: string;
+}
+
+export type ApplianceTarget = "Main" | "Ngate";
+export type ApplianceUpdateStatus =
+  | "Compatible"
+  | "Outdated"
+  | "Incompatible"
+  | "NotInstalled"
+  | "ProbeFailed";
+
+export interface ApplianceInspectionWire {
+  target: ApplianceTarget;
+  status: ApplianceUpdateStatus;
+  current_version: string | null;
+  required_version: string | null;
+  detail: string | null;
 }
 
 export type VpnConfigWire =

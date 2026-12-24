@@ -515,11 +515,18 @@ async fn stop_daemon(
     log: tauri::State<'_, gui_log::GuiLog>,
 ) -> Result<(), String> {
     let _ = log.emit("daemon.shutdown", Default::default());
-    // Демон гаснет после ответа — обрыв соединения вместо Ok не считаем
-    // ошибкой: команда принята.
-    match control_request(&daemon.token(), bottle_core::ipc::GuiRequest::Shutdown).await {
-        Ok(bottle_core::ipc::GuiReply::Error { message }) => Err(message),
-        Ok(_) | Err(_) => Ok(()),
+    // Ответ подтверждает остановку всех бутылок. Потеря соединения или
+    // истёкший таймаут больше не маскируются под успешный Shutdown.
+    match control_request_with_timeout(
+        &daemon.token(),
+        bottle_core::ipc::GuiRequest::Shutdown,
+        std::time::Duration::from_secs(5 * 60),
+    )
+    .await?
+    {
+        bottle_core::ipc::GuiReply::Ok => Ok(()),
+        bottle_core::ipc::GuiReply::Error { message } => Err(message),
+        other => Err(format!("неожиданный ответ демона на Shutdown: {other:?}")),
     }
 }
 
@@ -566,19 +573,43 @@ struct ApplianceUpgradeReply {
 async fn upgrade_appliance(
     daemon: tauri::State<'_, DaemonHandle>,
     force: bool,
+    target: Option<bottle_core::ipc::ApplianceTarget>,
 ) -> Result<ApplianceUpgradeReply, String> {
+    let request = match target {
+        Some(target) => bottle_core::ipc::GuiRequest::UpgradeTarget { target, force },
+        None => bottle_core::ipc::GuiRequest::Upgrade { force },
+    };
     match control_request_with_timeout(
         &daemon.token(),
-        bottle_core::ipc::GuiRequest::Upgrade { force },
+        request,
         std::time::Duration::from_secs(5 * 60),
     )
     .await?
     {
-        bottle_core::ipc::GuiReply::Upgraded { previous, current } => {
-            Ok(ApplianceUpgradeReply { previous, current })
-        }
+        bottle_core::ipc::GuiReply::Upgraded { previous, current }
+        | bottle_core::ipc::GuiReply::TargetUpgraded {
+            previous, current, ..
+        } => Ok(ApplianceUpgradeReply { previous, current }),
         bottle_core::ipc::GuiReply::Error { message } => Err(message),
         other => Err(format!("неожиданный ответ демона на upgrade: {other:?}")),
+    }
+}
+
+/// Машиночитаемая сверка основного и NGate appliance с rootfs релиза.
+#[tauri::command]
+async fn inspect_appliances(
+    daemon: tauri::State<'_, DaemonHandle>,
+) -> Result<Vec<bottle_core::ipc::ApplianceInspection>, String> {
+    match control_request_with_timeout(
+        &daemon.token(),
+        bottle_core::ipc::GuiRequest::InspectAppliances,
+        std::time::Duration::from_secs(60),
+    )
+    .await?
+    {
+        bottle_core::ipc::GuiReply::ApplianceInspections { items } => Ok(items),
+        bottle_core::ipc::GuiReply::Error { message } => Err(message),
+        other => Err(format!("неожиданный ответ демона на inspect: {other:?}")),
     }
 }
 
@@ -1299,24 +1330,43 @@ async fn open_editor(
 }
 
 /// Подтверждённый выход: шлёт демону `Shutdown` (стоп бутылок → выход)
-/// и завершает GUI. Демон недоступен/не наш — просто выходим.
+/// и завершает GUI только после подтверждения. Если демона уже нет,
+/// выход разрешён; если Shutdown принят к исполнению, но не подтверждён,
+/// GUI остаётся открытым и показывает ошибку.
 #[tauri::command]
 async fn confirm_quit(
     app: tauri::AppHandle,
     state: tauri::State<'_, DaemonHandle>,
 ) -> Result<(), String> {
-    const QUIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+    const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
     let token = state.token();
-    let _ = tokio::time::timeout(QUIT_TIMEOUT, async {
-        if let Some(client) = daemon_client::DaemonClient::new() {
-            if client.connect(&token).await.is_ok() {
-                let _ = client.request(bottle_core::ipc::GuiRequest::Shutdown).await;
-            }
+    let Some(client) = daemon_client::DaemonClient::new() else {
+        app.exit(0);
+        return Ok(());
+    };
+    if let Err(error) = client.connect(&token).await {
+        tracing::info!(%error, "демон недоступен при выходе GUI");
+        app.exit(0);
+        return Ok(());
+    }
+    match client
+        .request_with_timeout(bottle_core::ipc::GuiRequest::Shutdown, SHUTDOWN_TIMEOUT)
+        .await
+    {
+        Ok(bottle_core::ipc::GuiReply::Ok) => {
+            app.exit(0);
+            Ok(())
         }
-    })
-    .await;
-    app.exit(0);
-    Ok(())
+        Ok(bottle_core::ipc::GuiReply::Error { message }) => Err(format!(
+            "Выход отменён: демон не подтвердил остановку всех бутылок: {message}"
+        )),
+        Ok(other) => Err(format!(
+            "Выход отменён: неожиданный ответ демона на Shutdown: {other:?}"
+        )),
+        Err(error) => Err(format!(
+            "Выход отменён: не удалось подтвердить остановку демона и бутылок: {error}"
+        )),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1452,6 +1502,7 @@ fn main() {
             daemon_stats,
             doctor,
             upgrade_appliance,
+            inspect_appliances,
             update_credentials,
             update_bottle_credentials,
             editor_context,

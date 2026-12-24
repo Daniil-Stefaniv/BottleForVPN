@@ -231,6 +231,45 @@ pub struct CheckItem {
     pub detail: String,
 }
 
+/// Независимый Linux-апплайенс, необходимый группе протоколов.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ApplianceTarget {
+    /// Основной дистрибутив `pogrebok`.
+    Main,
+    /// Выделенный дистрибутив `pogrebok-ngate`.
+    Ngate,
+}
+
+/// Результат сравнения установленного appliance с rootfs текущего релиза.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApplianceUpdateStatus {
+    /// Установленная версия совпадает с поставляемой, handshake успешен.
+    Compatible,
+    /// Handshake успешен, но rootfs релиза новее/другой версии.
+    Outdated,
+    /// Агент отверг версию протокола демона.
+    Incompatible,
+    /// Дистрибутив ещё не импортирован: обновление не требуется.
+    NotInstalled,
+    /// Проверка не завершилась; автоматический переимпорт запрещён.
+    ProbeFailed,
+}
+
+/// Машиночитаемый статус одной цели для сценария обновления GUI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplianceInspection {
+    /// Цель проверки.
+    pub target: ApplianceTarget,
+    /// Нужно ли обновление и безопасно ли его начинать.
+    pub status: ApplianceUpdateStatus,
+    /// Версия из последнего `HelloAck`, если handshake успешен.
+    pub current_version: Option<String>,
+    /// Версия из `etc/bottle-appliance-version` поставляемого rootfs.
+    pub required_version: Option<String>,
+    /// Причина `ProbeFailed` либо пояснение для GUI.
+    pub detail: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // Протокол GUI↔демон (0.3, спека §5): GUI — хозяин хранилища, демон —
 // исполнитель без диска. Control-соединение: запрос/ответ GuiRequest/
@@ -292,10 +331,19 @@ pub enum GuiRequest {
     Subscribe { token: String },
     /// Диагностика окружения; доступна без токена (CLI `pogrebok`).
     Doctor,
+    /// Проверить обе независимые цели без изменения дистрибутивов.
+    InspectAppliances,
     /// Переимпорт собственного Linux-апплаенса после остановки бутылок.
     /// Обычное обновление затрагивает только дистрибутив Погребка; force —
     /// аварийный сброс с остановкой WSL целиком и требует подтверждения GUI.
     Upgrade { force: bool },
+    /// Поцелевой переимпорт; автоматический сценарий использует force=false.
+    UpgradeTarget {
+        /// Какой независимый дистрибутив обновить.
+        target: ApplianceTarget,
+        /// Разрешить подтверждённый пользователем полный сброс WSL.
+        force: bool,
+    },
     /// Экспорт журналов в ZIP; доступен без токена (CLI `pogrebok`).
     LogsExport { dest: Option<PathBuf> },
     /// Статистика демона для карт состояния в Диагностике.
@@ -315,6 +363,14 @@ pub enum GuiReply {
     DoctorReport { items: Vec<CheckItem> },
     /// Ответ на `Upgrade`: версия протокола апплаенса до и после переимпорта.
     Upgraded {
+        previous: Option<String>,
+        current: String,
+    },
+    /// Ответ на `InspectAppliances`: отдельный статус каждой цели.
+    ApplianceInspections { items: Vec<ApplianceInspection> },
+    /// Ответ на `UpgradeTarget`.
+    TargetUpgraded {
+        target: ApplianceTarget,
         previous: Option<String>,
         current: String,
     },
@@ -648,6 +704,11 @@ mod tests {
             GuiRequest::Doctor,
             GuiRequest::Upgrade { force: false },
             GuiRequest::Upgrade { force: true },
+            GuiRequest::InspectAppliances,
+            GuiRequest::UpgradeTarget {
+                target: ApplianceTarget::Ngate,
+                force: false,
+            },
             GuiRequest::LogsExport { dest: None },
             GuiRequest::LogsExport {
                 dest: Some(PathBuf::from("C:\\logs.zip")),
@@ -678,6 +739,20 @@ mod tests {
             GuiReply::Upgraded {
                 previous: Some("4".to_string()),
                 current: "5".to_string(),
+            },
+            GuiReply::ApplianceInspections {
+                items: vec![ApplianceInspection {
+                    target: ApplianceTarget::Ngate,
+                    status: ApplianceUpdateStatus::Outdated,
+                    current_version: Some("1.0.0".to_string()),
+                    required_version: Some("1.0.1".to_string()),
+                    detail: None,
+                }],
+            },
+            GuiReply::TargetUpgraded {
+                target: ApplianceTarget::Ngate,
+                previous: Some("1.0.0".to_string()),
+                current: "1.0.1".to_string(),
             },
             GuiReply::Path("C:\\logs.zip".to_string()),
         ];
