@@ -25,6 +25,8 @@
 
 #![cfg(target_os = "linux")]
 
+mod common;
+
 use std::future::Future;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -36,6 +38,7 @@ use std::time::{Duration, Instant};
 use agent::bottles::Bottles;
 use bottle_core::profile::TunnelProtocol;
 use bottle_core::protocol::{err, AgentReply, BottleStatusInfo, ForwardPort, UpArgs};
+use common::remove_detached_veth;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -427,14 +430,12 @@ fn cleanup_foreign_stands() {
     }
 }
 
-/// Сносит хостовые veth первых слотов, оставшиеся от аварийно
-/// завершённых соседних стендов (паника не доходит до разбора):
-/// иначе чужой p<idx> ломает `ip link add` этого теста.
+/// Сносит только отсоединённые хостовые veth первых слотов, оставшиеся
+/// от аварийно завершённых соседних стендов. Живой p<idx> пропускается:
+/// последующий up сообщит о конфликте, не разрывая чужую бутылку.
 fn remove_stale_veths() {
     for idx in 1..=4u8 {
-        let _ = Command::new("ip")
-            .args(["link", "del", &format!("p{idx}")])
-            .status();
+        remove_detached_veth(&format!("p{idx}"));
     }
 }
 

@@ -120,7 +120,10 @@ function Show-ApplianceState {
     foreach ($distro in @('pogrebok', $CiDistro)) {
         Write-Host "----- дистрибутив ${distro}: ps / слушатели / адреса -----"
         $ErrorActionPreference = 'Continue'
-        $probe = & wsl.exe -d $distro --exec /bin/sh -c 'ps; echo ---; ss -ltnp; echo ---; ip -o addr' 2>&1
+        $probe = & wsl.exe -d $distro --exec /bin/sh -c 'ps; echo ---; ss -ltnp; echo ---; ip -o addr; echo ---; ip route; echo ---; iptables -t nat -S' 2>&1
+        if ($distro -eq $CiDistro) {
+            $probe += & wsl.exe -d $distro --exec /bin/sh -c 'ip netns exec srv wg show; echo ---; ip netns exec srv ip route' 2>&1
+        }
         $ErrorActionPreference = 'Stop'
         Write-Host ($probe | Out-String)
     }
@@ -210,6 +213,8 @@ fi
 # (2) Форвардинг (путь бутылка -> DNAT -> srv) и мягкий rp_filter.
 echo 1 > /proc/sys/net/ipv4/ip_forward
 echo 0 > /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || true
+# p1 создаётся позднее агентом и наследует default, а не all.
+echo 0 > /proc/sys/net/ipv4/conf/default/rp_filter 2>/dev/null || true
 
 # (3) Остатки возможного прошлого прогона стенда.
 ip netns del srv 2>/dev/null || true

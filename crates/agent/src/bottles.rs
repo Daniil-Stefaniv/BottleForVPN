@@ -1764,15 +1764,15 @@ mod tests {
         assert_eq!(status[0].state, "down");
         let detail = status[0].detail.as_deref().unwrap();
         assert!(detail.contains("сбой проверки data-plane"));
-        #[cfg(windows)]
+        #[cfg(not(target_os = "linux"))]
         assert!(
             detail.contains("не удалось запустить ip"),
-            "на Windows внешняя проверка должна сообщить о недоступном ip: {detail}"
+            "без iproute2 внешняя проверка должна сообщить о недоступном ip: {detail}"
         );
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
         assert!(
-            detail.contains("ip link show dev np1"),
-            "ошибка должна указывать на внешнюю проверку: {detail}"
+            detail.contains("ip link show dev p1"),
+            "основной appliance должен проверять свой внешний veth: {detail}"
         );
     }
 

@@ -11,6 +11,8 @@
 
 #![cfg(target_os = "linux")]
 
+mod common;
+
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpStream};
 use std::path::Path;
@@ -19,6 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use agent::netns::{netns_down, netns_up, set_dns, NetworkScope, Slot, SlotTable};
+use common::remove_detached_veth;
 
 /// Идентификатор тестовой бутылки.
 const ID: &str = "t-a";
@@ -121,6 +124,15 @@ async fn main_and_ngate_first_slots_coexist_without_veth_deletion() {
         "main veth потерян после NGate up: {main_veth}"
     );
 
+    // Регрессия: очистка перед соседним тестом не должна удалить np1,
+    // даже если это имя уже занято рабочей NGate-бутылкой.
+    remove_detached_veth("np1");
+    let ngate_veth = ip_output(&["-details", "link", "show", "dev", "np1"]);
+    assert!(
+        ngate_veth.contains("link-netns ngate-bottle-t-ngate"),
+        "очистка удалила живой NGate veth: {ngate_veth}"
+    );
+
     let conflict = netns_up(&main_slot, "t-conflict", &[], 49203).await;
     assert!(
         conflict.is_err(),
@@ -175,18 +187,16 @@ fn cleanup_scope_leftovers() {
         let _ = std::fs::remove_dir_all(format!("/etc/netns/{name}"));
     }
     for name in ["p1", "np1"] {
-        let _ = Command::new("ip").args(["link", "del", name]).status();
+        remove_detached_veth(name);
     }
 }
 
-/// Сносит хостовые veth первых слотов, оставшиеся от аварийно
-/// завершённых соседних стендов (паника не доходит до разбора):
-/// иначе чужой p<idx> ломает `ip link add` этого теста.
+/// Сносит только отсоединённые хостовые veth первых слотов, оставшиеся
+/// от аварийно завершённых соседних стендов. Живой p<idx> пропускается:
+/// последующий netns_up сообщит о конфликте, не разрывая чужую бутылку.
 fn remove_stale_veths() {
     for idx in 1..=4u8 {
-        let _ = Command::new("ip")
-            .args(["link", "del", &format!("p{idx}")])
-            .status();
+        remove_detached_veth(&format!("p{idx}"));
     }
 }
 

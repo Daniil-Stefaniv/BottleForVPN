@@ -21,6 +21,8 @@
 
 #![cfg(target_os = "linux")]
 
+mod common;
+
 use std::future::Future;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -30,6 +32,7 @@ use std::time::{Duration, Instant};
 
 use agent::netns::{netns_down, netns_up, SlotTable};
 use agent::wg::{parse_wg_config, tunnel_down, tunnel_up_wg};
+use common::remove_detached_veth;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -283,14 +286,12 @@ fn cleanup_leftovers() {
     cleanup_foreign_stands();
 }
 
-/// Сносит хостовые veth первых слотов, оставшиеся от аварийно
-/// завершённых соседних стендов (паника не доходит до разбора):
-/// иначе чужой p<idx> ломает `ip link add` этого теста.
+/// Сносит только отсоединённые хостовые veth первых слотов, оставшиеся
+/// от аварийно завершённых соседних стендов. Живой p<idx> пропускается:
+/// последующий netns_up сообщит о конфликте, не разрывая чужую бутылку.
 fn remove_stale_veths() {
     for idx in 1..=4u8 {
-        let _ = Command::new("ip")
-            .args(["link", "del", &format!("p{idx}")])
-            .status();
+        remove_detached_veth(&format!("p{idx}"));
     }
 }
 

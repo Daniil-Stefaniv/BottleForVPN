@@ -111,10 +111,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y iproute2 iptables wireguard-tools wireguard-go openvpn
       # Все root-интеграционные тесты (netns_lifecycle, wg_handshake,
-      # bottles_e2e, openvpn_e2e) — #[ignore].
+      # bottles_e2e, openvpn_e2e) — #[ignore]. Внутри одного test-binary
+      # они используют общие слоты p1..p4 и обязаны идти последовательно.
       # Явный PATH: secure_path sudo сбрасывает его, и cargo из
       # ~/.cargo/bin иначе не находится («sudo: cargo: command not found»).
-      - run: sudo -E env "PATH=$PATH" cargo test -p agent --no-fail-fast -- --ignored
+      - run: sudo -E env "PATH=$PATH" cargo test -p agent --no-fail-fast -- --ignored --test-threads=1
 
   appliance-build:
     runs-on: ubuntu-latest
@@ -223,14 +224,18 @@ jobs:
   # SHA256SUMS; публикация GitHub Release с русским текстом.
   release-build:
     runs-on: windows-latest
-    needs: [appliance-build, gui-build, wsl-integration]
-    # `always()` нужен из-за матрицы GUI: недоступный macOS-раннер не
-    # должен блокировать Windows-релиз, если rootfs и Windows GUI уже
-    # опубликованы как артефакты. Их наличие дополнительно проверяют
-    # download-artifact и шаг валидации ниже.
+    needs: [rust-checks, windows-checks, macos-checks, agent-integration, appliance-build, gui-build, wsl-integration]
+    # `always()` позволяет вычислить условие после завершения матрицы GUI,
+    # но каждая обязательная проверка явно должна завершиться успехом:
+    # пакеты не публикуются при красном Rust, macOS или root-integration.
     if: >-
       always() &&
+      needs.rust-checks.result == 'success' &&
+      needs.windows-checks.result == 'success' &&
+      needs.macos-checks.result == 'success' &&
+      needs.agent-integration.result == 'success' &&
       needs.appliance-build.result == 'success' &&
+      needs.gui-build.result == 'success' &&
       needs.wsl-integration.result == 'success' &&
       (startsWith(github.ref, 'refs/tags/v') ||
        (github.event_name == 'workflow_dispatch' && startsWith(inputs.release_tag, 'v')))
